@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <string_view>
@@ -12,13 +13,15 @@ constexpr int kMaxName = 256;
 
 struct Key
 {
-	char buf[kMaxPath];
+	// Keep the lookup leaf after the directory key's terminator so neither needs copying.
+	char buf[kMaxPath + kMaxName];
 	int ends[kMaxDepth]; // ends[i]: length of the prefix that ends with directory component i
 	int n = 0;
 	int drive = -1;      // 0 = a:, -1 = no drive
 	size_t len = 0;
-	char name[kMaxName]; // normalized lookup leaf
-	int nameLen = -1;    // -1: a listing cannot answer for this leaf
+	size_t nameLen = 0;
+
+	std::string_view Name() const { return { buf + len + 1, nameLen }; }
 };
 
 enum class Norm
@@ -34,41 +37,32 @@ static inline bool IsSep( C c, bool verbatim )
 	return c == '\\' || ( !verbatim && c == '/' );
 }
 
-static inline char LowerAscii( unsigned c )
+static inline constexpr char LowerAscii( unsigned c )
 {
 	return static_cast<char>( c >= 'A' && c <= 'Z' ? c + 32 : c );
 }
 
-static inline bool IsPlainChar( unsigned c )
-{
-	return c >= 0x20 && c < 0x80 && c != ':' && c != '*' && c != '?' && c != '"' && c != '<' && c != '>' &&
-		c != '|' && c != '~' && c != '\\' && c != '/';
-}
+inline constexpr auto kPlainAscii = [] {
+	std::array<char, 128> table{};
+	for ( unsigned c = 0x20; c < table.size(); ++c ) table[c] = LowerAscii( c );
+	for ( unsigned c : std::string_view( ":*?\"<>|~\\/" ) ) table[c] = 0;
+	return table;
+}();
 
 // CON, PRN, AUX, NUL, COM0-9, LPT0-9 (with any extension) and CONIN$/CONOUT$ open devices, not files.
-inline bool IsDeviceName( const char* name, int len )
+inline bool IsDeviceName( const char* name, size_t len )
 {
-	int base = 0;
-	while ( base < len && name[base] != '.' && name[base] != ' ' ) base++;
+	switch ( name[0] )
+	{
+		case 'a': case 'c': case 'l': case 'n': case 'p': break;
+		default: return false;
+	}
+	size_t base = 1;
+	while ( base < len && base < 8 && name[base] != '.' && name[base] != ' ' ) ++base;
+	if ( base == 8 ) return false; // No reserved base exceeds seven bytes.
 	std::string_view b( name, base );
 	if ( b == "con" || b == "prn" || b == "aux" || b == "nul" || b == "conin$" || b == "conout$" ) return true;
 	return base == 4 && ( b.substr( 0, 3 ) == "com" || b.substr( 0, 3 ) == "lpt" ) && b[3] >= '0' && b[3] <= '9';
-}
-
-template <typename C>
-int PlainName( const C* p, size_t len, char* out )
-{
-	if ( len == 0 || len >= kMaxName ) return -1;
-	for ( size_t i = 0; i < len; i++ )
-	{
-		unsigned c = static_cast<unsigned>( p[i] );
-		if constexpr ( sizeof( C ) == 1 ) c &= 0xff;
-		if ( !IsPlainChar( c ) ) return -1;
-		out[i] = LowerAscii( c );
-	}
-	if ( out[len - 1] == '.' || out[len - 1] == ' ' ) return -1; // Windows strips these: "a." is "a"
-	if ( IsDeviceName( out, static_cast<int>( len ) ) ) return -1;
-	return static_cast<int>( len );
 }
 
 // Include the leaf in the key for mutations; keep it separate for lookups.
@@ -78,7 +72,7 @@ Norm Normalize( const C* p, Key& k, bool keyLast )
 	k.n = 0;
 	k.len = 0;
 	k.drive = -1;
-	k.nameLen = -1;
+	k.nameLen = 0;
 	if ( !p ) return Norm::NotLocal;
 
 	size_t i = 0;
@@ -95,39 +89,44 @@ Norm Normalize( const C* p, Key& k, bool keyLast )
 	k.buf[0] = static_cast<char>( d );
 	k.buf[1] = ':';
 	size_t len = 2;
-	i += 3;
+	p += i + 3;
+	while ( IsSep( *p, verbatim ) ) ++p;
 
-	for ( ;; )
+	while ( *p )
 	{
-		while ( IsSep( p[i], verbatim ) ) i++;
-		if ( !p[i] ) break;
-
-		size_t start = i;
-		while ( p[i] && !IsSep( p[i], verbatim ) )
+		char* out = k.buf + len + 1;
+		size_t clen = 0;
+		for ( ; clen < kMaxName - 1; ++clen )
 		{
-			if ( verbatim && p[i] == '/' ) return Norm::Unsupported;
-			i++;
+			const unsigned c = static_cast<unsigned>( p[clen] );
+			if ( c >= kPlainAscii.size() || !kPlainAscii[c] ) break;
+			out[clen] = kPlainAscii[c];
 		}
-		size_t clen = i - start;
-		size_t next = i;
-		while ( IsSep( p[next], verbatim ) ) next++;
-		bool last = p[next] == 0;
+		p += clen;
 
-		if ( ( clen == 1 && p[start] == '.' ) || ( clen == 2 && p[start] == '.' && p[start + 1] == '.' ) )
+		// A bad leaf may still use the directory key, but a bad directory cannot.
+		const C* end = p;
+		while ( *end && *end != '\\' && *end != '/' ) ++end;
+		if ( verbatim && *end == '/' ) return Norm::Unsupported;
+		const bool complete = end == p;
+		p = end;
+		while ( IsSep( *p, verbatim ) ) ++p;
+
+		if ( complete && ( clen == 1 || ( clen == 2 && out[1] == '.' ) ) && out[0] == '.' )
 			return Norm::Unsupported;
 
-		if ( last && !keyLast )
+		// Win32 strips a trailing dot or space; don't key an alias.
+		const bool plain = complete && clen != 0 && out[clen - 1] != '.' && out[clen - 1] != ' ' && !IsDeviceName( out, clen );
+		if ( !*p && !keyLast )
 		{
-			k.nameLen = PlainName( p + start, clen, k.name );
+			if ( plain ) k.nameLen = clen;
 			break;
 		}
 
-		if ( len + 1 + clen >= kMaxPath || k.n >= kMaxDepth ) return Norm::Unsupported;
-		k.buf[len++] = '\\';
-		if ( PlainName( p + start, clen, k.buf + len ) < 0 ) return Norm::Unsupported;
-		len += clen;
+		if ( !plain || len + 1 + clen >= kMaxPath || k.n >= kMaxDepth ) return Norm::Unsupported;
+		k.buf[len] = '\\';
+		len += 1 + clen;
 		k.ends[k.n++] = static_cast<int>( len );
-		i = next;
 	}
 
 	k.len = len;

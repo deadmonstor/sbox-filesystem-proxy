@@ -41,9 +41,8 @@ LookupCache::Answer LookupCache::CachedAnswer( const Key& k )
 {
 	if ( k.n == 0 || !cache_.MayHaveAnswers() ) return Answer::None;
 
-	const auto leaf = k.nameLen > 0 ? std::string_view( k.name, k.nameLen ) : std::string_view();
 	AcquireSRWLockShared( &lock_ );
-	const auto answer = cache_.Lookup( { k.buf, k.len }, { k.ends, static_cast<size_t>( k.n ) }, leaf );
+	const auto answer = cache_.Lookup( { k.buf, k.len }, { k.ends, static_cast<size_t>( k.n ) }, k.Name() );
 	ReleaseSRWLockShared( &lock_ );
 #if !SBOX_PROXY_LOGS
 	if ( answer != Answer::None ) fastMisses_.fetch_add( 1, std::memory_order_relaxed );
@@ -317,7 +316,7 @@ bool LookupCache::ListDirectory( std::string_view dir, NameSet& names )
 
 void LookupCache::LearnListing( const Key& k )
 {
-	if ( k.n == 0 || k.nameLen <= 0 ) return;
+	if ( k.n == 0 || k.nameLen == 0 ) return;
 	std::string_view dir( k.buf, k.ends[k.n - 1] );
 
 	AcquireSRWLockExclusive( &lock_ );

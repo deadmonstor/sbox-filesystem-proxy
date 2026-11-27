@@ -69,6 +69,8 @@ cmake --build out/core-tests --config Release
 ctest --test-dir out/core-tests -C Release --output-on-failure
 ```
 
+The native Windows build also includes `fsproxy_path_key_tests`, which checks lookup and mutation key rules without loading the engine. Run it with `ctest --test-dir build -R fsproxy_path_key --output-on-failure`.
+
 ## Benches
 
 ### FileExists
