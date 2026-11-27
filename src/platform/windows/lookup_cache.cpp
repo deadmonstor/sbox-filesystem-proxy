@@ -1,6 +1,8 @@
 #include "lookup_cache.h"
 #include "path_key.h"
+#if SBOX_PROXY_LOGS
 #include "proxy_telemetry.h"
+#endif
 
 #include <iterator>
 #include <utility>
@@ -43,6 +45,9 @@ LookupCache::Answer LookupCache::CachedAnswer( const Key& k )
 	AcquireSRWLockShared( &lock_ );
 	const auto answer = cache_.Lookup( { k.buf, k.len }, { k.ends, static_cast<size_t>( k.n ) }, leaf );
 	ReleaseSRWLockShared( &lock_ );
+#if !SBOX_PROXY_LOGS
+	if ( answer != Answer::None ) fastMisses_.fetch_add( 1, std::memory_order_relaxed );
+#endif
 	return answer;
 }
 
@@ -146,7 +151,9 @@ void LookupCache::WatchVolume( Volume& vol )
 	vol.state.store( VolFailed );
 	InvalidateVolume( drive );
 	SetEvent( vol.armed );
+#if SBOX_PROXY_LOGS
 	telemetry_.Log( "watch on %c: stopped (error %lu); nothing on it is cached any more", 'A' + drive, error );
+#endif
 	if ( dir != INVALID_HANDLE_VALUE ) CloseHandle( dir );
 	if ( event ) CloseHandle( event );
 	if ( buffer ) HeapFree( GetProcessHeap(), 0, buffer );

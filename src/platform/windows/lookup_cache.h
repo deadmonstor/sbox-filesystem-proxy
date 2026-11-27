@@ -13,7 +13,11 @@ class ProxyTelemetry;
 class LookupCache
 {
 public:
+#if SBOX_PROXY_LOGS
 	explicit LookupCache( ProxyTelemetry& telemetry ) : telemetry_( telemetry ) {}
+#else
+	uint64_t FastMisses() const { return fastMisses_.load( std::memory_order_relaxed ); }
+#endif
 
 	using Answer = NegativeCache::Answer;
 	enum class Origin { Mutation, CreatedDirectory, Watcher };
@@ -49,7 +53,11 @@ private:
 	static bool ListDirectory( std::string_view dir, NameSet& names );
 	void LearnListing( const Key& key );
 
+#if SBOX_PROXY_LOGS
 	ProxyTelemetry& telemetry_;
+#else
+	std::atomic<uint64_t> fastMisses_{};
+#endif
 	SRWLOCK lock_ = SRWLOCK_INIT;
 	NegativeCache cache_{ '\\' };
 	std::atomic<bool> exiting_{ false };

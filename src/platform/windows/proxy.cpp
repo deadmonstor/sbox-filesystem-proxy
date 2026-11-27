@@ -1,7 +1,9 @@
 #include "filesystem_hooks.h"
 #include "lookup_cache.h"
 #include "proxy_stats.h"
+#if SBOX_PROXY_LOGS
 #include "proxy_telemetry.h"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -24,16 +26,20 @@ namespace
 	struct Config
 	{
 		Mode mode;
+#if SBOX_PROXY_LOGS
 		bool diagnostics;
 		bool snapshots;
+#endif
 	};
 
+#if SBOX_PROXY_LOGS
 	bool EnvironmentFlag( const wchar_t* name )
 	{
 		wchar_t value[4];
 		const auto length = GetEnvironmentVariableW( name, value, static_cast<DWORD>( std::size( value ) ) );
 		return length > 0 && length < std::size( value ) && value[0] == L'1';
 	}
+#endif
 
 	Config ReadConfig()
 	{
@@ -42,9 +48,14 @@ namespace
 		const bool set = length > 0 && length < std::size( value );
 		const auto* commandLine = GetCommandLineW();
 		const bool disabled = ( set && value[0] == L'0' ) || ( commandLine && wcsstr( commandLine, L"-nofsproxy" ) );
+		const bool count = set && _wcsicmp( value, L"count" ) == 0;
+#if SBOX_PROXY_LOGS
 		const bool diagnostics = EnvironmentFlag( L"SBOX_FSPROXY_DIAG" );
-		const Mode mode = disabled ? Mode::ForwardOnly : set && _wcsicmp( value, L"count" ) == 0 ? Mode::Count : Mode::Cache;
+		const Mode mode = disabled ? Mode::ForwardOnly : count ? Mode::Count : Mode::Cache;
 		return { mode, diagnostics, diagnostics || EnvironmentFlag( L"SBOX_FSPROXY_SNAPSHOT" ) };
+#else
+		return { disabled || count ? Mode::ForwardOnly : Mode::Cache };
+#endif
 	}
 
 	[[noreturn]] void Fatal( const wchar_t* what )
@@ -59,10 +70,15 @@ namespace
 	{
 	public:
 		ProxyRuntime( HMODULE module, const wchar_t* binDir )
-			: module_( module ), config_( ReadConfig() ), cache_( telemetry_ )
+			: module_( module ), config_( ReadConfig() )
+#if SBOX_PROXY_LOGS
+			, cache_( telemetry_ )
+#endif
 		{
 			wcscpy_s( binDir_, binDir );
+#if SBOX_PROXY_LOGS
 			telemetry_.Initialize( binDir_ );
+#endif
 		}
 
 		void* Resolve( int index )
@@ -74,15 +90,22 @@ namespace
 		SboxFsProxyStats ReadStats() const
 		{
 			const auto& stats = cache_.Stats();
-			return { telemetry_.FastMisses(), stats.learned.load(), stats.invalidations.load(), stats.volumeResets.load(),
+#if SBOX_PROXY_LOGS
+			const auto fastMisses = telemetry_.FastMisses();
+#else
+			const auto fastMisses = cache_.FastMisses();
+#endif
+			return { fastMisses, stats.learned.load(), stats.invalidations.load(), stats.volumeResets.load(),
 				stats.missingCount.load(), config_.mode != Mode::ForwardOnly, hooksInstalled_.load(), stats.listingCount.load() };
 		}
 
-		void LogExit()
+		void Shutdown()
 		{
 			if ( !original_ ) return;
 			cache_.BeginShutdown();
+#if SBOX_PROXY_LOGS
 			telemetry_.LogExit( cache_ );
+#endif
 		}
 
 	private:
@@ -99,6 +122,7 @@ namespace
 			original_ = LoadLibraryExW( path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH );
 			if ( !original_ ) Fatal( L"filesystem_stdio_original.dll could not be loaded." );
 
+#if SBOX_PROXY_LOGS
 			if ( config_.mode == Mode::ForwardOnly )
 			{
 				telemetry_.Log( "cache off (SBOX_FSPROXY=0 or -nofsproxy): forwarding only" );
@@ -109,6 +133,9 @@ namespace
 				hooksInstalled_.store( InstallFilesystemHooks( original_, config_.mode == Mode::Cache ? &cache_ : nullptr,
 					telemetry_ ) );
 			}
+#else
+			if ( config_.mode == Mode::Cache ) hooksInstalled_.store( InstallFilesystemHooks( original_, cache_ ) );
+#endif
 
 			for ( size_t i = 0; i < std::size( ExportNames ); ++i )
 			{
@@ -124,7 +151,9 @@ namespace
 		Config config_;
 		std::once_flag initialize_;
 		std::atomic<uint32_t> hooksInstalled_{};
+#if SBOX_PROXY_LOGS
 		ProxyTelemetry telemetry_;
+#endif
 		LookupCache cache_;
 	};
 
@@ -157,7 +186,7 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, LPVOID reserved )
 	}
 	else if ( reason == DLL_PROCESS_DETACH && runtime )
 	{
-		if ( reserved ) runtime->LogExit();
+		if ( reserved ) runtime->Shutdown();
 		else delete runtime; // explicit unload is only possible before Resolve pins the module
 	}
 	return TRUE;

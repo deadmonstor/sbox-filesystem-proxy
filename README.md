@@ -27,6 +27,8 @@ External creates and renames can be missed until the watch delivers their notifi
 
 Build on Windows x64 with Visual Studio C++ tools, CMake, Ninja, and Git. Building does not install anything.
 
+Logging is compiled out by default. Use `build.bat -logs` or configure with `-DSBOX_PROXY_LOGS=ON` for log files, snapshots, and lookup timings. The default build still caches and exposes basic counters through `SboxFsProxy_GetStats`.
+
 ```bat
 build.bat
 powershell -NoProfile -File install.ps1 -GameDir "C:\path\to\game"
@@ -38,11 +40,11 @@ Close s&box before installing or uninstalling. The installer stages copies befor
 Environment:
 
 - `SBOX_FSPROXY=0`, or `-nofsproxy` on the command line: no hooks, forwarding only.
-- `SBOX_FSPROXY=count`: lookup hooks only; no mutation hooks or caching. Valve's lookups are counted and timed.
-- `SBOX_FSPROXY_SNAPSHOT=1`: write per-process counters to a snapshot every two seconds while lookups continue.
-- `SBOX_FSPROXY_DIAG=1`: include hot paths, directories, and extensions in the snapshots. These can contain local paths.
+- `SBOX_FSPROXY=count`: lookup hooks only; no mutation hooks or caching. With logging compiled out, this is forwarding-only.
+- `SBOX_FSPROXY_SNAPSHOT=1` (logs build): write per-process counters to a snapshot every two seconds while lookups continue.
+- `SBOX_FSPROXY_DIAG=1` (logs build): include hot paths, directories, and extensions in the snapshots. These can contain local paths.
 
-Each process logs to `game/logs/filesystem_proxy.log` whether the hooks went in. At a clean exit it also logs: the lookups by kind and outcome with their time, lookups per second since process start, and the caches' counters.
+Logging builds write `game/logs/filesystem_proxy.log` and add lookup timings and cache counters at clean exit. The PowerShell startup and editor benchmarks require a logging build; `fsproxy_bench` works with either build.
 
 ## Backend layout
 

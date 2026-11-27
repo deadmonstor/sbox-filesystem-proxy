@@ -2,7 +2,10 @@
 #include "lookup_cache.h"
 #include "path_key.h"
 #include "proxy_stats.h"
+#include "lookup_metrics.h"
+#if SBOX_PROXY_LOGS
 #include "proxy_telemetry.h"
+#endif
 
 #include <winternl.h>
 #include <MinHook.h>
@@ -32,7 +35,9 @@ using NtFsControlFileFn = NTSTATUS( NTAPI* )( HANDLE, HANDLE, PVOID, PVOID, PIO_
 struct HookContext
 {
 	LookupCache* cache;
+#if SBOX_PROXY_LOGS
 	ProxyTelemetry* telemetry;
+#endif
 	FioGetBaseFileInfoFn stat;
 	FioCreateFileFn open;
 	V_fopenUTF8Fn fopen;
@@ -43,46 +48,59 @@ struct HookContext
 };
 static HookContext hooks{};
 
-using LookupTimer = ProxyTelemetry::LookupTimer;
-using Outcome = ProxyTelemetry::Outcome;
-using enum ProxyTelemetry::Kind;
-using enum Outcome;
+using Kind = LookupMetrics::Kind;
+using enum Kind;
 
-// The error a cached answer stands for, or 0 to go to disk.
-static DWORD Answered( LookupTimer& timer, bool keyed, const Key& k )
+class LookupProbe
 {
-	if ( !hooks.cache || !keyed ) return 0;
-	const auto answer = hooks.cache->CachedAnswer( k );
-	if ( answer == LookupCache::Answer::None ) return 0;
-	timer.outcome = OutCache;
-	DWORD error = answer == LookupCache::Answer::PathNotFound ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND;
-	SetLastError( error );
-	return error;
-}
+public:
+	template <typename Char>
+	LookupProbe( [[maybe_unused]] Kind kind, const Char* path, bool existingOnly = true )
+#if SBOX_PROXY_LOGS
+		: timer_( *hooks.telemetry, kind ), existingOnly_( existingOnly )
+#endif
+	{
+		keyed_ = existingOnly && Normalize( path, key_, false ) == Norm::Ok;
+	}
 
-static Outcome OutcomeOf( bool found, DWORD error )
-{
-	if ( found ) return OutFound;
-	if ( error == ERROR_FILE_NOT_FOUND ) return OutFileNotFound;
-	if ( error == ERROR_PATH_NOT_FOUND ) return OutPathNotFound;
-	return OutOther;
-}
+	DWORD CachedError()
+	{
+		if ( !hooks.cache || !keyed_ ) return 0;
+		const auto answer = hooks.cache->CachedAnswer( key_ );
+		if ( answer == LookupCache::Answer::None ) return 0;
+#if SBOX_PROXY_LOGS
+		timer_.outcome = LookupMetrics::OutCache;
+#endif
+		const DWORD error = answer == LookupCache::Answer::PathNotFound ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND;
+		SetLastError( error );
+		return error;
+	}
 
-template <typename C>
-static void AfterDisk( LookupTimer& timer, bool lookup, bool keyed, bool found, DWORD error, const Key& k, const C* raw )
-{
-	timer.outcome = !lookup ? OutWrite : keyed ? OutcomeOf( found, error ) : OutUnkeyed;
-	if ( !lookup ) return;
-	if ( hooks.cache && keyed && !found ) hooks.cache->Learn( k, error );
-	if ( hooks.telemetry->HasPathDiagnostics() ) hooks.telemetry->RecordPath( timer.outcome, raw );
-}
+	template <typename Char>
+	void Observe( bool found, DWORD error, [[maybe_unused]] const Char* path )
+	{
+		if ( hooks.cache && keyed_ && !found ) hooks.cache->Learn( key_, error );
+#if SBOX_PROXY_LOGS
+		using enum LookupMetrics::Outcome;
+		timer_.outcome = !existingOnly_ ? OutWrite : !keyed_ ? OutUnkeyed : found ? OutFound :
+			error == ERROR_FILE_NOT_FOUND ? OutFileNotFound : error == ERROR_PATH_NOT_FOUND ? OutPathNotFound : OutOther;
+		if ( existingOnly_ && hooks.telemetry->HasPathDiagnostics() ) hooks.telemetry->RecordPath( timer_.outcome, path );
+#endif
+	}
+
+private:
+#if SBOX_PROXY_LOGS
+	ProxyTelemetry::LookupTimer timer_;
+	bool existingOnly_;
+#endif
+	Key key_;
+	bool keyed_;
+};
 
 static int Hook_FioGetBaseFileInfo( const char* path, FioBaseFileInfo* info, unsigned flags )
 {
-	LookupTimer timer( *hooks.telemetry, KindStat );
-	Key k;
-	bool keyed = Normalize( path, k, false ) == Norm::Ok;
-	if ( DWORD error = Answered( timer, keyed, k ) )
+	LookupProbe lookup( KindStat, path );
+	if ( const DWORD error = lookup.CachedError() )
 	{
 		memset( info, 0, sizeof( *info ) );
 		info->errorFlags = 0x40;
@@ -90,38 +108,32 @@ static int Hook_FioGetBaseFileInfo( const char* path, FioBaseFileInfo* info, uns
 	}
 
 	int result = hooks.stat( path, info, flags );
-	AfterDisk( timer, true, keyed, result == 0, static_cast<DWORD>( result ), k, path );
+	lookup.Observe( result == 0, static_cast<DWORD>( result ), path );
 	return result;
 }
 
 static int Hook_FioCreateFile( const char* path, int access, int share, int createMode, unsigned flags, void** handle )
 {
-	LookupTimer timer( *hooks.telemetry, KindOpen );
-	Key k;
-	const bool existingOnly = createMode == 0;
-	const bool keyed = existingOnly && Normalize( path, k, false ) == Norm::Ok;
-	if ( DWORD error = Answered( timer, keyed, k ) )
+	LookupProbe lookup( KindOpen, path, createMode == 0 );
+	if ( const DWORD error = lookup.CachedError() )
 	{
 		*handle = INVALID_HANDLE_VALUE;
 		return static_cast<int>( error );
 	}
 
 	int result = hooks.open( path, access, share, createMode, flags, handle );
-	AfterDisk( timer, existingOnly, keyed, result == 0, static_cast<DWORD>( result ), k, path );
+	lookup.Observe( result == 0, static_cast<DWORD>( result ), path );
 	return result;
 }
 
 static void* Hook_V_fopenUTF8( const char* path, const char* mode )
 {
-	LookupTimer timer( *hooks.telemetry, KindFopen );
-	Key k;
-	const bool existingOnly = mode && mode[0] == 'r';
-	const bool keyed = existingOnly && Normalize( path, k, false ) == Norm::Ok;
-	if ( Answered( timer, keyed, k ) ) return nullptr;
+	LookupProbe lookup( KindFopen, path, mode && mode[0] == 'r' );
+	if ( lookup.CachedError() ) return nullptr;
 
 	void* file = hooks.fopen( path, mode );
 	DWORD error = file ? 0 : GetLastError();
-	AfterDisk( timer, existingOnly, keyed, file != nullptr, error, k, path );
+	lookup.Observe( file != nullptr, error, path );
 	if ( !file ) SetLastError( error );
 	return file;
 }
@@ -130,14 +142,12 @@ static void* Hook_V_fopenUTF8( const char* path, const char* mode )
 static HANDLE WINAPI Hook_FindFirstFileExW( LPCWSTR pattern, FINDEX_INFO_LEVELS level, LPVOID data,
 	FINDEX_SEARCH_OPS op, LPVOID filter, DWORD flags )
 {
-	LookupTimer timer( *hooks.telemetry, KindFind );
-	Key k;
-	bool keyed = Normalize( pattern, k, false ) == Norm::Ok;
-	if ( Answered( timer, keyed, k ) ) return INVALID_HANDLE_VALUE;
+	LookupProbe lookup( KindFind, pattern );
+	if ( lookup.CachedError() ) return INVALID_HANDLE_VALUE;
 
 	HANDLE h = hooks.find( pattern, level, data, op, filter, flags );
 	DWORD error = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-	AfterDisk( timer, true, keyed, h != INVALID_HANDLE_VALUE, error, k, pattern );
+	lookup.Observe( h != INVALID_HANDLE_VALUE, error, pattern );
 	if ( error ) SetLastError( error );
 	return h;
 }
@@ -351,10 +361,18 @@ static bool HookNtApi( const char* name, F hook, F& original )
 	return true;
 }
 
+#if SBOX_PROXY_LOGS
 uint32_t InstallFilesystemHooks( HMODULE original, LookupCache* cache, ProxyTelemetry& telemetry )
+#else
+uint32_t InstallFilesystemHooks( HMODULE original, LookupCache& activeCache )
+#endif
 {
-	hooks.cache = cache;
+#if SBOX_PROXY_LOGS
 	hooks.telemetry = &telemetry;
+#else
+	auto* cache = &activeCache;
+#endif
+	hooks.cache = cache;
 
 	bool invalidation = false;
 	if ( cache && MH_Initialize() == MH_OK )
@@ -383,9 +401,11 @@ uint32_t InstallFilesystemHooks( HMODULE original, LookupCache* cache, ProxyTele
 
 	const uint32_t mask = ( stat ? HookMask::Stat : 0 ) | ( open ? HookMask::Open : 0 ) |
 		( fopen ? HookMask::Fopen : 0 ) | ( find ? HookMask::Find : 0 ) | ( invalidation ? HookMask::Mutation : 0 );
+#if SBOX_PROXY_LOGS
 	const char* mode = mask & HookMask::Lookups ? ( cache ? "on" : "off, counting only (SBOX_FSPROXY=count)" ) :
 		"OFF (hooks failed)";
 	telemetry.Log( "cache %s: FioGetBaseFileInfo=%d FioCreateFile=%d V_fopenUTF8=%d FindFirstFileExW=%d invalidation=%d",
 		mode, stat, open, fopen, find, invalidation );
+#endif
 	return mask;
 }

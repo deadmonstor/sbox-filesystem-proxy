@@ -6,5 +6,9 @@
 class LookupCache;
 class ProxyTelemetry;
 
-// A null cache installs lookup instrumentation only. The DLL keeps these objects alive until exit.
+#if SBOX_PROXY_LOGS
+// A null cache installs lookup instrumentation only.
 uint32_t InstallFilesystemHooks( HMODULE original, LookupCache* cache, ProxyTelemetry& telemetry );
+#else
+uint32_t InstallFilesystemHooks( HMODULE original, LookupCache& cache );
+#endif

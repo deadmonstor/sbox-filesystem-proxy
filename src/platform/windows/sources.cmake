@@ -12,20 +12,23 @@ FetchContent_Declare(minhook
 	GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(minhook)
 
+option(SBOX_PROXY_LOGS "Compile in logs, snapshots, and per-lookup timing" OFF)
+
 add_library(filesystem_proxy SHARED
-	src/lookup_metrics.cpp
 	src/negative_cache.cpp
 	${CMAKE_CURRENT_LIST_DIR}/proxy.cpp
 	${CMAKE_CURRENT_LIST_DIR}/filesystem_hooks.cpp
 	${CMAKE_CURRENT_LIST_DIR}/lookup_cache.cpp
-	${CMAKE_CURRENT_LIST_DIR}/proxy_telemetry.cpp
 	${CMAKE_CURRENT_LIST_DIR}/thunks.asm
 	${CMAKE_CURRENT_LIST_DIR}/exports.def
 	${CMAKE_CURRENT_LIST_DIR}/version.rc)
+if(SBOX_PROXY_LOGS)
+	target_sources(filesystem_proxy PRIVATE src/lookup_metrics.cpp ${CMAKE_CURRENT_LIST_DIR}/proxy_telemetry.cpp)
+endif()
 set_target_properties(filesystem_proxy PROPERTIES OUTPUT_NAME filesystem_stdio)
 target_include_directories(filesystem_proxy PRIVATE src)
 target_link_libraries(filesystem_proxy PRIVATE minhook)
-target_compile_definitions(filesystem_proxy PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(filesystem_proxy PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX SBOX_PROXY_LOGS=$<BOOL:${SBOX_PROXY_LOGS}>)
 target_compile_options(filesystem_proxy PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive->)
 
 # The current integration benchmark calls the Windows engine's native interfaces.
