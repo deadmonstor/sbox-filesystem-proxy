@@ -11,10 +11,13 @@
 #include <unordered_set>
 
 struct Key;
+class ProxyTelemetry;
 
 class LookupCache
 {
 public:
+	explicit LookupCache( ProxyTelemetry& telemetry ) : telemetry_( telemetry ) {}
+
 	enum class Answer { None, PathNotFound, FileNotFound };
 	enum class Origin { Mutation, CreatedDirectory, Watcher };
 
@@ -73,6 +76,7 @@ private:
 	static bool ListDirectory( std::string_view dir, NameSet& names );
 	void LearnListing( const Key& key );
 
+	ProxyTelemetry& telemetry_;
 	SRWLOCK lock_ = SRWLOCK_INIT;
 	std::set<std::string, std::less<>> missing_;
 	std::unordered_set<std::string_view, NameHash> missingIndex_; // views into missing_

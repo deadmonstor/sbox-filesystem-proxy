@@ -1,6 +1,7 @@
 #include "lookup_cache.h"
+#include "path_tree.h"
 #include "path_key.h"
-#include "proxy_log.h"
+#include "proxy_telemetry.h"
 
 #include <iterator>
 #include <utility>
@@ -12,52 +13,14 @@ constexpr size_t kMaxListedNames = 2000000;
 constexpr uint32_t kListAfterMisses = 2;   // list a directory once this many names were missing from it
 constexpr uint32_t kUnlistable = 0xffffffff;
 
-
-static bool StartsWithDir( std::string_view s, std::string_view prefix )
-{
-	return s.size() >= prefix.size() && s.compare( 0, prefix.size(), prefix ) == 0 &&
-		( s.size() == prefix.size() || s[prefix.size()] == '\\' );
-}
-
-static std::string_view KeyOf( const std::string& s ) { return s; }
-template <typename V>
-static std::string_view KeyOf( const std::pair<const std::string, V>& p ) { return p.first; }
-
-// Erases `prefix` and its descendants, calling onErase before destroying each key.
-template <typename M, typename F>
-static size_t EraseUnder( M& m, std::string_view prefix, F onErase )
-{
-	size_t erased = 0;
-	for ( auto it = m.lower_bound( prefix ); it != m.end(); )
-	{
-		std::string_view s = KeyOf( *it );
-		if ( s.compare( 0, prefix.size(), prefix ) != 0 ) break; // past every key starting with prefix
-		if ( !StartsWithDir( s, prefix ) )
-		{
-			++it;
-			continue;
-		}
-		onErase( *it );
-		it = m.erase( it );
-		erased++;
-	}
-	return erased;
-}
-
-template <typename M>
-static size_t EraseUnder( M& m, std::string_view prefix )
-{
-	return EraseUnder( m, prefix, []( auto& ) {} );
-}
-
 size_t LookupCache::EraseMissingUnder( std::string_view prefix )
 {
-	return EraseUnder( missing_, prefix, [this]( const std::string& key ) { missingIndex_.erase( key ); } );
+	return PathTree::Erase<'\\'>( missing_, prefix, [this]( const std::string& key ) { missingIndex_.erase( key ); } );
 }
 
 size_t LookupCache::EraseListingsUnder( std::string_view prefix )
 {
-	return EraseUnder( listings_, prefix, [this]( auto& entry ) {
+	return PathTree::Erase<'\\'>( listings_, prefix, [this]( auto& entry ) {
 		listedNames_ -= entry.second.size();
 		listingIndex_.erase( entry.first );
 	} );
@@ -120,8 +83,8 @@ void LookupCache::OnNameAppeared( std::string_view key, Origin origin, uint64_t 
 	recentAppearances_[previous % kRecentAppearances] = { previous, NameHash{}( parent ) };
 
 	size_t erased = EraseMissingUnder( key ) + EraseListingsUnder( key );
-	EraseUnder( dirOk_, key );
-	EraseUnder( dirMisses_, key );
+	PathTree::Erase<'\\'>( dirOk_, key );
+	PathTree::Erase<'\\'>( dirMisses_, key );
 	if ( NameSet* names = FindListing( parent ) )
 	{
 		if ( names->emplace( key.substr( parent.size() + 1 ) ).second ) ++listedNames_;
@@ -161,8 +124,8 @@ void LookupCache::InvalidateVolume( int drive )
 		char root[3] = { static_cast<char>( 'a' + drive ), ':', 0 };
 		EraseMissingUnder( root );
 		EraseListingsUnder( root );
-		EraseUnder( dirOk_, root );
-		EraseUnder( dirMisses_, root );
+		PathTree::Erase<'\\'>( dirOk_, root );
+		PathTree::Erase<'\\'>( dirMisses_, root );
 	}
 	UpdateCounts();
 	ReleaseSRWLockExclusive( &lock_ );
@@ -309,7 +272,7 @@ void LookupCache::WatchVolume( Volume& vol )
 	vol.state.store( VolFailed );
 	InvalidateVolume( drive );
 	SetEvent( vol.armed );
-	Log( "watch on %c: stopped (error %lu); nothing on it is cached any more", 'A' + drive, error );
+	telemetry_.Log( "watch on %c: stopped (error %lu); nothing on it is cached any more", 'A' + drive, error );
 	if ( dir != INVALID_HANDLE_VALUE ) CloseHandle( dir );
 	if ( event ) CloseHandle( event );
 	if ( buffer ) HeapFree( GetProcessHeap(), 0, buffer );

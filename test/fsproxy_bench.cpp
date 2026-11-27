@@ -5,6 +5,8 @@
 //
 // Run it against both DLLs: the checks must pass on each, and the timings are the comparison.
 
+#include "proxy_stats.h"
+
 #include <windows.h>
 #include <winioctl.h>
 
@@ -22,13 +24,7 @@ using CreateInterfaceFn = void* ( * )( const char*, int* );
 using AddSearchPathFn = void ( * )( void*, const char* path, const char* pathID, int addType, int priority, int );
 using FileExistsFn = bool ( * )( void*, const char* name, const char* pathID );
 
-struct Stats
-{
-	uint64_t fastMisses, learned, invalidations, volumeResets, entries;
-	uint32_t enabled, hooksInstalled;
-	uint64_t listings;
-};
-using GetStatsFn = void ( * )( Stats* );
+using GetStatsFn = void ( * )( SboxFsProxyStats* );
 
 constexpr int kSearchPaths = 23;
 constexpr int kHasCommon = 18; // like core/ in the issue's trace
@@ -288,17 +284,18 @@ int wmain( int argc, wchar_t** argv )
 
 	if ( getStats )
 	{
-		Stats s = {};
+		SboxFsProxyStats s{};
 		getStats( &s );
 		wchar_t mode[16] = {};
 		GetEnvironmentVariableW( L"SBOX_FSPROXY", mode, static_cast<DWORD>( std::size( mode ) ) );
 		if ( !s.enabled )
 			Check( s.hooksInstalled == 0 && s.fastMisses == 0, "forwarding: no hooks or cached answers" );
 		else if ( _wcsicmp( mode, L"count" ) == 0 )
-			Check( ( s.hooksInstalled & 1u ) && !( s.hooksInstalled & 16u ) && s.fastMisses == 0,
+			Check( ( s.hooksInstalled & HookMask::Stat ) && !( s.hooksInstalled & HookMask::Mutation ) && s.fastMisses == 0,
 				"counting: stat hook active, no mutation hooks or cached answers" );
 		else
-			Check( ( s.hooksInstalled & 17u ) == 17u && s.fastMisses > 0 && s.learned > 0,
+			Check( ( s.hooksInstalled & ( HookMask::Stat | HookMask::Mutation ) ) == ( HookMask::Stat | HookMask::Mutation ) &&
+				s.fastMisses > 0 && s.learned > 0,
 				"caching: stat and mutation hooks active, cached misses observed" );
 		printf( "  proxy: enabled=%u hooks=0x%x answered=%llu learned=%llu cached=%llu listings=%llu invalidations=%llu "
 			"resets=%llu\n", s.enabled, s.hooksInstalled, s.fastMisses, s.learned, s.entries, s.listings, s.invalidations,

@@ -42,7 +42,18 @@ Environment:
 
 Each process logs to `game/logs/filesystem_proxy.log` whether the hooks went in. At a clean exit it also logs: the lookups by kind and outcome with their time, lookups per second since process start, and the caches' counters.
 
-`src/proxy.cpp` owns DLL forwarding, hooks, and diagnostics. `LookupCache` in `src/lookup_cache.cpp` owns the caches, their invalidation state, and volume watches. `src/path_key.h` contains the shared path normalization rules.
+## Backend layout
+
+`CMakeLists.txt` selects a backend by target OS. `src/platform/windows/sources.cmake` is the only one today.
+
+| Responsibility | Windows implementation | Linux / macOS backend |
+|---|---|---|
+| Load and forward the native filesystem | `proxy.cpp`, `thunks.asm`, `exports.def` | ELF forwarding on Linux; Mach-O loader and signing on macOS |
+| Intercept lookups and in-process mutations | `filesystem_hooks.cpp` | Verify the shipped engine's imports and ABI before choosing an interception mechanism |
+| Key paths and keep negative entries valid | `path_key.h`, `lookup_cache.cpp` | POSIX path semantics and platform-specific change delivery; do not use async notifications as proof that no create happened |
+| Report diagnostics | `proxy_telemetry.cpp` | Platform clock, process identity, and log I/O |
+
+`src/path_tree.h` erases cached subtrees without depending on an OS or separator. `src/proxy_stats.h` shares the stats layout with the benchmark. Add another backend under `src/platform/linux` or `src/platform/macos` and select it in the top-level CMake file; keep native headers and dependencies in that backend. There is no virtual dispatch on the lookup path.
 
 ## Benches
 
