@@ -13,6 +13,7 @@ FetchContent_Declare(minhook
 FetchContent_MakeAvailable(minhook)
 
 add_library(filesystem_proxy SHARED
+	src/negative_cache.cpp
 	${CMAKE_CURRENT_LIST_DIR}/proxy.cpp
 	${CMAKE_CURRENT_LIST_DIR}/filesystem_hooks.cpp
 	${CMAKE_CURRENT_LIST_DIR}/lookup_cache.cpp

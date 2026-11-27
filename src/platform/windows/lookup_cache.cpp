@@ -1,134 +1,33 @@
 #include "lookup_cache.h"
-#include "path_tree.h"
 #include "path_key.h"
 #include "proxy_telemetry.h"
 
 #include <iterator>
 #include <utility>
 
-constexpr size_t kMaxMissing = 200000;
-constexpr size_t kMaxVerdicts = 50000;
 constexpr size_t kMaxNamesPerListing = 50000;
-constexpr size_t kMaxListedNames = 2000000;
-constexpr uint32_t kListAfterMisses = 2;
-constexpr uint32_t kUnlistable = 0xffffffff;
-
-size_t LookupCache::EraseMissingUnder( std::string_view prefix )
-{
-	return PathTree::Erase<'\\'>( missing_, prefix, [this]( const std::string& key ) { missingIndex_.erase( key ); } );
-}
-
-size_t LookupCache::EraseListingsUnder( std::string_view prefix )
-{
-	return PathTree::Erase<'\\'>( listings_, prefix, [this]( auto& entry ) {
-		listedNames_ -= entry.second.size();
-		listingIndex_.erase( entry.first );
-	} );
-}
-
-void LookupCache::ClearListings()
-{
-	listingIndex_.clear();
-	listings_.clear();
-	listedNames_ = 0;
-}
-
-LookupCache::NameSet* LookupCache::FindListing( std::string_view dir )
-{
-	auto it = listingIndex_.find( dir );
-	return it == listingIndex_.end() ? nullptr : it->second;
-}
-
-// lock_ held exclusively.
-void LookupCache::SetListing( std::string_view dir, NameSet&& names )
-{
-	if ( listedNames_ + names.size() > kMaxListedNames || listings_.size() >= kMaxVerdicts ) ClearListings();
-	auto it = listings_.lower_bound( dir );
-	if ( it == listings_.end() || it->first != dir )
-		it = listings_.emplace_hint( it, std::string( dir ), NameSet() );
-	listedNames_ -= it->second.size();
-	it->second = std::move( names );
-	listedNames_ += it->second.size();
-	listingIndex_.try_emplace( it->first, &it->second );
-}
-
-void LookupCache::UpdateCounts()
-{
-	stats_.missingCount.store( missing_.size(), std::memory_order_relaxed );
-	stats_.listingCount.store( listings_.size(), std::memory_order_relaxed );
-}
-
-
-// True if the ring accounts for every change in [from, to) and none appeared directly in dir.
-bool LookupCache::NothingAppearedIn( std::string_view dir, uint64_t from, uint64_t to ) const
-{
-	if ( to - from > kRecentAppearances ) return false;
-	size_t hash = NameHash{}( dir );
-	for ( uint64_t g = from; g < to; g++ )
-	{
-		const RecentAppearance& recent = recentAppearances_[g % kRecentAppearances];
-		if ( recent.generation != g || recent.parentHash == hash ) return false; // unknown (volume reset), or a child
-	}
-	return true;
-}
 
 void LookupCache::OnNameAppeared( std::string_view key, Origin origin, uint64_t genBefore )
 {
 	if ( exiting_.load( std::memory_order_relaxed ) ) return;
 
 	AcquireSRWLockExclusive( &lock_ );
-	const uint64_t previous = generation_.fetch_add( 1 );
-	const auto parent = ParentOf( key );
-	recentAppearances_[previous % kRecentAppearances] = { previous, NameHash{}( parent ) };
-
-	size_t erased = EraseMissingUnder( key ) + EraseListingsUnder( key );
-	PathTree::Erase<'\\'>( dirOk_, key );
-	PathTree::Erase<'\\'>( dirMisses_, key );
-	if ( NameSet* names = FindListing( parent ) )
-	{
-		if ( names->emplace( key.substr( parent.size() + 1 ) ).second ) ++listedNames_;
-	}
-	if ( origin == Origin::CreatedDirectory && NothingAppearedIn( key, genBefore, previous ) )
-	{
-		const auto ok = dirOk_.find( parent );
-		if ( ok != dirOk_.end() && ok->second )
-		{
-			if ( dirOk_.size() >= kMaxVerdicts ) dirOk_.clear();
-			dirOk_.try_emplace( std::string( key ), true );
-			SetListing( key, NameSet() );
-		}
-	}
-	UpdateCounts();
+	cache_.OnNameAppeared( key, origin == Origin::CreatedDirectory ? std::optional( genBefore ) : std::nullopt );
 	ReleaseSRWLockExclusive( &lock_ );
-	if ( erased ) stats_.invalidations.fetch_add( 1, std::memory_order_relaxed );
 }
 
 void LookupCache::InvalidateVolume( int drive )
 {
-	// A learner must not be able to start in the generation we are about to invalidate.
 	if ( exiting_.load( std::memory_order_relaxed ) ) return;
 
 	AcquireSRWLockExclusive( &lock_ );
-	generation_.fetch_add( 1 );
-	if ( drive < 0 )
-	{
-		missingIndex_.clear();
-		missing_.clear();
-		ClearListings();
-		dirOk_.clear();
-		dirMisses_.clear();
-	}
+	if ( drive < 0 ) cache_.Invalidate( {} );
 	else
 	{
-		char root[3] = { static_cast<char>( 'a' + drive ), ':', 0 };
-		EraseMissingUnder( root );
-		EraseListingsUnder( root );
-		PathTree::Erase<'\\'>( dirOk_, root );
-		PathTree::Erase<'\\'>( dirMisses_, root );
+		const char root[]{ static_cast<char>( 'a' + drive ), ':', 0 };
+		cache_.Invalidate( root );
 	}
-	UpdateCounts();
 	ReleaseSRWLockExclusive( &lock_ );
-	stats_.volumeResets.fetch_add( 1, std::memory_order_relaxed );
 }
 
 void LookupCache::BeginShutdown()
@@ -138,32 +37,11 @@ void LookupCache::BeginShutdown()
 
 LookupCache::Answer LookupCache::CachedAnswer( const Key& k )
 {
-	if ( k.n == 0 ) return Answer::None;
-	bool missing = stats_.missingCount.load( std::memory_order_relaxed ) != 0;
-	bool listings = stats_.listingCount.load( std::memory_order_relaxed ) != 0;
-	if ( !missing && !listings ) return Answer::None;
+	if ( k.n == 0 || !cache_.MayHaveAnswers() ) return Answer::None;
 
-	Answer answer = Answer::None;
+	const auto leaf = k.nameLen > 0 ? std::string_view( k.name, k.nameLen ) : std::string_view();
 	AcquireSRWLockShared( &lock_ );
-	for ( int i = k.n - 1; i >= 0 && answer == Answer::None; i-- )
-	{
-		std::string_view dir( k.buf, static_cast<size_t>( k.ends[i] ) );
-		if ( missing && missingIndex_.contains( dir ) )
-		{
-			answer = Answer::PathNotFound;
-		}
-		else if ( listings && i > 0 )
-		{
-			std::string_view parent( k.buf, static_cast<size_t>( k.ends[i - 1] ) );
-			NameSet* names = FindListing( parent );
-			if ( names && !names->contains( dir.substr( parent.size() + 1 ) ) ) answer = Answer::PathNotFound;
-		}
-	}
-	if ( answer == Answer::None && listings && k.nameLen > 0 )
-	{
-		NameSet* names = FindListing( std::string_view( k.buf, static_cast<size_t>( k.ends[k.n - 1] ) ) );
-		if ( names && !names->contains( std::string_view( k.name, k.nameLen ) ) ) answer = Answer::FileNotFound;
-	}
+	const auto answer = cache_.Lookup( { k.buf, k.len }, { k.ends, static_cast<size_t>( k.n ) }, leaf );
 	ReleaseSRWLockShared( &lock_ );
 	return answer;
 }
@@ -313,15 +191,14 @@ bool LookupCache::EnsureVolumeWatched( int drive )
 bool LookupCache::DirIsCacheable( std::string_view dir, uint64_t generation )
 {
 	AcquireSRWLockShared( &lock_ );
-	if ( generation_.load() != generation )
+	if ( Generation() != generation )
 	{
 		ReleaseSRWLockShared( &lock_ );
 		return false;
 	}
-	auto it = dirOk_.find( dir );
-	int known = it == dirOk_.end() ? -1 : it->second;
+	const auto known = cache_.DirectoryVerdict( dir );
 	ReleaseSRWLockShared( &lock_ );
-	if ( known >= 0 ) return known != 0;
+	if ( known ) return *known;
 
 	bool isRoot = dir.size() == 2;
 	bool ok = false;
@@ -355,11 +232,7 @@ bool LookupCache::DirIsCacheable( std::string_view dir, uint64_t generation )
 	if ( ok && !isRoot ) ok = DirIsCacheable( ParentOf( dir ), generation );
 
 	AcquireSRWLockExclusive( &lock_ );
-	if ( generation_.load() == generation )
-	{
-		if ( dirOk_.size() >= kMaxVerdicts ) dirOk_.clear();
-		dirOk_.try_emplace( std::string( dir ), ok );
-	}
+	if ( Generation() == generation ) cache_.RecordDirectoryVerdict( dir, ok );
 	else ok = false;
 	ReleaseSRWLockExclusive( &lock_ );
 	return ok;
@@ -394,20 +267,7 @@ void LookupCache::LearnMissingDir( const Key& k )
 
 	AcquireSRWLockExclusive( &lock_ );
 	if ( volumes_[k.drive].state.load() == VolArmed && Generation() == generation )
-	{
-		if ( missing_.size() >= kMaxMissing )
-		{
-			missingIndex_.clear();
-			missing_.clear();
-		}
-		auto [it, added] = missing_.emplace( missing );
-		if ( added )
-		{
-			missingIndex_.insert( *it );
-			stats_.learned.fetch_add( 1, std::memory_order_relaxed );
-		}
-		UpdateCounts();
-	}
+		cache_.RecordMissingDirectory( missing );
 	ReleaseSRWLockExclusive( &lock_ );
 }
 
@@ -454,19 +314,9 @@ void LookupCache::LearnListing( const Key& k )
 	std::string_view dir( k.buf, k.ends[k.n - 1] );
 
 	AcquireSRWLockExclusive( &lock_ );
-	uint32_t misses = 0;
-	if ( !FindListing( dir ) )
-	{
-		auto it = dirMisses_.find( dir );
-		if ( it == dirMisses_.end() )
-		{
-			if ( dirMisses_.size() >= kMaxVerdicts ) dirMisses_.clear();
-			it = dirMisses_.try_emplace( std::string( dir ), 0 ).first;
-		}
-		if ( it->second != kUnlistable ) misses = ++it->second;
-	}
+	const bool needsListing = cache_.NeedsListing( dir );
 	ReleaseSRWLockExclusive( &lock_ );
-	if ( misses < kListAfterMisses || !EnsureVolumeWatched( k.drive ) ) return;
+	if ( !needsListing || !EnsureVolumeWatched( k.drive ) ) return;
 
 	const uint64_t generation = Generation();
 	NameSet names;
@@ -475,16 +325,8 @@ void LookupCache::LearnListing( const Key& k )
 	AcquireSRWLockExclusive( &lock_ );
 	if ( volumes_[k.drive].state.load() == VolArmed && Generation() == generation )
 	{
-		if ( listed )
-		{
-			SetListing( dir, std::move( names ) );
-			stats_.listingsBuilt.fetch_add( 1, std::memory_order_relaxed );
-			UpdateCounts();
-		}
-		else if ( auto it = dirMisses_.find( dir ); it != dirMisses_.end() )
-		{
-			it->second = kUnlistable;
-		}
+		if ( listed ) cache_.RecordListing( dir, std::move( names ) );
+		else cache_.SkipListing( dir );
 	}
 	ReleaseSRWLockExclusive( &lock_ );
 }

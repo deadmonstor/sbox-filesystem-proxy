@@ -13,17 +13,17 @@ namespace PathTree
 	std::string_view Key( const std::pair<const std::string, Value>& entry ) { return entry.first; }
 
 	// Paths are pre-normalized by the backend and ordered lexicographically. The callback can drop
-	// any borrowed views before the owning key is destroyed. A root ending in Separator is allowed.
-	template <char Separator, typename Index, typename BeforeErase>
-	std::size_t Erase( Index& index, std::string_view prefix, BeforeErase beforeErase )
+	// any borrowed views before the owning key is destroyed. Roots may end in the separator.
+	template <typename Index, typename BeforeErase>
+	std::size_t Erase( Index& index, std::string_view prefix, char separator, BeforeErase beforeErase )
 	{
-		const bool root = prefix.empty() || prefix.back() == Separator;
+		const bool root = prefix.empty() || prefix.back() == separator;
 		std::size_t count = 0;
 		for ( auto it = index.lower_bound( prefix ); it != index.end(); )
 		{
 			const auto path = Key( *it );
 			if ( !path.starts_with( prefix ) ) break;
-			if ( root || path.size() == prefix.size() || path[prefix.size()] == Separator )
+			if ( root || path.size() == prefix.size() || path[prefix.size()] == separator )
 			{
 				beforeErase( *it );
 				it = index.erase( it );
@@ -34,9 +34,9 @@ namespace PathTree
 		return count;
 	}
 
-	template <char Separator, typename Index>
-	std::size_t Erase( Index& index, std::string_view prefix )
+	template <typename Index>
+	std::size_t Erase( Index& index, std::string_view prefix, char separator )
 	{
-		return Erase<Separator>( index, prefix, []( const auto& ) {} );
+		return Erase( index, prefix, separator, []( const auto& ) {} );
 	}
 }
