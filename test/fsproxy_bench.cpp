@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winioctl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,8 @@
 #include <cwchar>
 #include <filesystem>
 #include <iterator>
+#include <latch>
+#include <thread>
 #include <vector>
 
 using CreateInterfaceFn = void* ( * )( const char*, int* );
@@ -89,19 +92,85 @@ static bool RunCmd( const std::wstring& command )
 	return succeeded;
 }
 
-static double MicrosPerCall( const char* name, int iterations )
+static double MicrosPerCall( const char* name, int iterations, int callers, bool expected )
 {
-	auto start = std::chrono::steady_clock::now();
-	for ( int i = 0; i < iterations; i++ ) Exists( name );
-	std::chrono::duration<double, std::micro> took = std::chrono::steady_clock::now() - start;
-	return took.count() / iterations;
+	using Clock = std::chrono::steady_clock;
+	auto run = [name, iterations] {
+		int found = 0;
+		for ( int i = 0; i < iterations; ++i ) found += Exists( name );
+		return found;
+	};
+
+	Clock::time_point start, end;
+	uint64_t found;
+	if ( callers == 1 )
+	{
+		start = Clock::now();
+		found = run();
+		end = Clock::now();
+	}
+	else
+	{
+		struct Sample { Clock::time_point end; int found; };
+		std::vector<Sample> samples( callers );
+		std::latch ready( callers ), go( 1 );
+		std::vector<std::jthread> workers;
+		workers.reserve( callers );
+		try
+		{
+			for ( auto& sample : samples )
+			{
+				workers.emplace_back( [&ready, &go, &run, &sample] {
+					ready.count_down();
+					go.wait();
+					const int hits = run();
+					sample = { Clock::now(), hits };
+				} );
+			}
+		}
+		catch ( ... )
+		{
+			go.count_down(); // let the started workers exit before their destructors join
+			throw;
+		}
+		ready.wait();
+		start = Clock::now();
+		go.count_down();
+		workers.clear(); // join before reading the samples
+
+		end = start;
+		found = 0;
+		for ( const auto& sample : samples )
+		{
+			end = std::max( end, sample.end );
+			found += sample.found;
+		}
+	}
+
+	const auto calls = static_cast<uint64_t>( iterations ) * callers;
+	if ( found != ( expected ? calls : 0 ) )
+	{
+		printf( "  FAIL  %s: %llu of %llu calls reported a hit\n", name, found, calls );
+		++g_failures;
+	}
+	return std::chrono::duration<double, std::micro>( end - start ).count() / static_cast<double>( calls );
+}
+
+static bool ReadInt( const wchar_t* value, int min, int max, int& result )
+{
+	wchar_t* end;
+	errno = 0;
+	const long parsed = wcstol( value, &end, 10 );
+	if ( errno || end == value || *end || parsed < min || parsed > max ) return false;
+	result = static_cast<int>( parsed );
+	return true;
 }
 
 int wmain( int argc, wchar_t** argv )
 {
-	if ( argc < 2 || argc > 3 )
+	if ( argc < 2 || argc > 4 )
 	{
-		fputs( "usage: fsproxy_bench <filesystem DLL> [iterations]\n", stderr );
+		fputs( "usage: fsproxy_bench <filesystem DLL> [iterations per caller] [callers]\n", stderr );
 		return 2;
 	}
 	std::error_code pathError;
@@ -112,17 +181,16 @@ int wmain( int argc, wchar_t** argv )
 		return 2;
 	}
 	int iterations = 20000;
-	if ( argc > 2 )
+	int callers = 1;
+	if ( argc > 2 && !ReadInt( argv[2], 0, INT_MAX, iterations ) )
 	{
-		wchar_t* end;
-		errno = 0;
-		long value = wcstol( argv[2], &end, 10 );
-		if ( errno || end == argv[2] || *end || value < 0 || value > INT_MAX )
-		{
-			fputs( "iterations must be a non-negative integer (0 runs only the checks)\n", stderr );
-			return 2;
-		}
-		iterations = static_cast<int>( value );
+		fputs( "iterations must be a non-negative integer (0 runs only the checks)\n", stderr );
+		return 2;
+	}
+	if ( argc > 3 && !ReadInt( argv[3], 1, 64, callers ) )
+	{
+		fputs( "callers must be an integer between 1 and 64\n", stderr );
+		return 2;
 	}
 
 	const auto binDir = dll.parent_path();
@@ -279,11 +347,15 @@ int wmain( int argc, wchar_t** argv )
 
 	if ( iterations )
 	{
-		MicrosPerCall( "common/missing.hlsl", iterations < 1000 ? iterations : 1000 );
-		double miss = MicrosPerCall( "common/missing.hlsl", iterations );
-		double hit = MicrosPerCall( "common/shared.hlsl", iterations );
-		printf( "  FileExists over %d search paths: miss %.2f us, hit %.2f us (%d calls each)\n", kSearchPaths, miss, hit,
-			iterations );
+		constexpr auto missing = "common/missing.hlsl";
+		constexpr auto present = "common/shared.hlsl";
+		const int warmup = std::min( iterations, 1000 );
+		MicrosPerCall( missing, warmup, callers, false );
+		const double miss = MicrosPerCall( missing, iterations, callers, false );
+		MicrosPerCall( present, warmup, callers, true );
+		const double hit = MicrosPerCall( present, iterations, callers, true );
+		printf( "  FileExists over %d search paths: miss %.2f us, hit %.2f us (%d calls per caller, %d caller(s))\n",
+			kSearchPaths, miss, hit, iterations, callers );
 	}
 
 	if ( getStats )

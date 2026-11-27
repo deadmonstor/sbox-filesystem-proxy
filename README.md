@@ -73,7 +73,7 @@ ctest --test-dir out/core-tests -C Release --output-on-failure
 
 ### FileExists
 
-`build/fsproxy_bench.exe <dll> [iterations]` loads the specified filesystem DLL, adds 23 `GAME` search paths with the file in only the 19th, and drives `IBaseFileSystem::FileExists`. It checks in-process creates, copies, renames, hard links and junction changes, and waits up to 2 s for each external change. Pass `0` iterations to run just the checks. The benchmark vtable slots (`IFileSystem` 11 = `AddSearchPath`, `IBaseFileSystem` 10 = `FileExists`) were verified against engine build `ccb1a704`; check them before using the benchmark on another build.
+`build/fsproxy_bench.exe <dll> [iterations per caller] [callers]` loads the specified filesystem DLL, adds 23 `GAME` search paths with the file in only the 19th, and drives `IBaseFileSystem::FileExists`. It checks in-process creates, copies, renames, hard links and junction changes, and waits up to 2 s for each external change. Pass `0` iterations to run just the checks. Timed calls use one caller by default; parallel results are wall time divided by total calls, not per-call latency. The benchmark vtable slots (`IFileSystem` 11 = `AddSearchPath`, `IBaseFileSystem` 10 = `FileExists`) were verified against engine build `ccb1a704`; check them before using the benchmark on another build.
 
 The timings below predate the cache and watcher cleanup. They are historical measurements, not verification of the current build.
 
