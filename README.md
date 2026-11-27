@@ -7,7 +7,7 @@ The proxy stands in for `filesystem_stdio.dll`:
 - It forwards all five exports (`CreateInterface`, `InstallSchemaBindings`, `GetResourceManifests`, `GetResourceManifestCount`, `BinaryProperties_GetValue`) to Valve's DLL, renamed `filesystem_stdio_original.dll`. Every interface, vtable and object is still Valve's.
 - It patches the original's imports of tier0's `FioGetBaseFileInfo` (FS_stat), `FioCreateFile` and `V_fopenUTF8` (FS_fopen), and of `FindFirstFileExW`, so lookups go through two caches:
   - **Missing directories.** Anything under a directory known not to exist fails with `ERROR_PATH_NOT_FOUND`, as the OS would.
-  - **Directory listings.** Once two names have been missing from a directory that exists, the directory is listed. After that, a name or subdirectory that isn't in the listing fails with `ERROR_FILE_NOT_FOUND` or `ERROR_PATH_NOT_FOUND`. A directory the game creates starts out as an empty listing, so lookups under it never touch the disk. That's what the content build's per-job `staging\<n>` folders need: each job creates one, mounts all 17 content roots in it, and deletes it.
+  - **Directory listings.** Once two names have been missing from a directory that exists, the directory is listed. A name or subdirectory absent from a listing can fail without hitting the disk. A directory the game creates under a known cacheable parent can get an empty listing immediately; a watch notification for that path drops the listing.
 
 Neither cache ever answers "found": a file that exists is always opened or stat'd for real.
 
@@ -16,35 +16,41 @@ Neither cache ever answers "found": a file that exists is always opened or stat'
 - Entries only come from the disk: a real `ERROR_PATH_NOT_FOUND` confirmed by probing up to the nearest existing parent, or a directory listing.
 - Only plain paths are cached: drive letter, ASCII, no 8.3 names, no device names (`nul`, `com1`...), no junction, symlink or SUBST in the parent chain (checked with `GetFinalPathNameByHandle`), no case-sensitive directories.
 - A name can only start existing when it, or a directory above it, is created or renamed into place:
-  - **In this process:** every create, rename and hard link reaches `NtCreateFile` or `NtSetInformationFile`, which are hooked (MinHook on ntdll). A new name is added to its directory's listing, and anything at or under it is dropped, before the call returns. That covers the engine, the resource compiler, `CopyFile`, and managed `File`/`Directory` calls. Without these hooks the proxy doesn't cache anything.
-  - **In other processes:** each fixed volume with entries has a recursive `ReadDirectoryChangesW` watch for file and directory names, handled the same way; an overflow drops the whole volume. The watch's echo of a name this process made in the last 2 s is skipped.
-- A directory becoming a junction, symlink or mount point (`FSCTL_SET_REPARSE_POINT`, through the `NtFsControlFile` hook) or changing case sensitivity drops everything under it.
+  - **In this process:** MinHook detours `NtCreateFile`, `NtSetInformationFile` and `NtFsControlFile`. For supported create, rename and hard-link operations, the destination name is added to the parent's listing and entries at or below the destination are dropped before the hook returns. Caching requires these hooks.
+  - **Across processes:** a recursive `ReadDirectoryChangesW` watch covers file and directory names on each volume with entries. Every appearance drops entries at or below that path. A repeated notification may be a different object at the same path, so it is not discarded. Overflow drops the whole volume; permanent watch failure stops learning on that volume.
+- In-process reparse-point and case-sensitivity changes invalidate the affected path.
 - A generation counter throws away an entry learned while an invalidation ran. A new directory only gets its empty listing if nothing appeared inside it between its create call and the update.
 
-The one window left: a name made by another process (git, Explorer) and looked up within the watch thread's wake-up time. In the bench that was under 0.1 ms.
+External creates and renames can be missed until the watch delivers their notification. The watch does not cover in-place reparse-point or case-sensitivity changes by other processes. Operations through path aliases may also rely on the watch rather than synchronous invalidation. Treat the proxy as experimental, not a transparent replacement for the native filesystem.
 
 ## Use
 
 ```bat
-build.bat            :: builds into build/, then install.ps1 swaps it in
-uninstall.bat        :: puts Valve's DLL back
+build.bat -noinstall :: builds into build/ without touching the game
+powershell -File install.ps1 -GameDir D:\path\to\game
+uninstall.bat D:\path\to\game
 ```
 
-`install.ps1` is safe to rerun. `Setup.bat`, and the engine's `SboxBuild build`, put Valve's DLL back whenever its hash doesn't match the artifact manifest. After either one, run `install.ps1` again and the restored DLL becomes the new original. The proxy doesn't depend on a particular build: it finds the imports by the functions' addresses, and with a missing import it just forwards.
+Close s&box before installing or uninstalling. The installer stages copies before replacing the live DLL; uninstall only replaces a proxy or restores a missing DLL. `Setup.bat` or `SboxBuild build` can restore Valve's DLL. If that happens, rerunning the installer backs up the restored version before installing the proxy again. The proxy patches only imports it finds; compatible exports and native signatures are still required.
 
 Environment:
 
 - `SBOX_FSPROXY=0`, or `-nofsproxy` on the command line: no hooks, forwarding only.
-- `SBOX_FSPROXY=count`: hooks in, caches off. Valve's lookups are unchanged but counted and timed, which is the "before" for comparisons.
-- `SBOX_FSPROXY_DIAG=1`: also log where the lookups that reach the disk go (missing names by directory, found files by directory and extension).
+- `SBOX_FSPROXY=count`: lookup hooks only; no mutation hooks or caching. Valve's lookups are counted and timed.
+- `SBOX_FSPROXY_SNAPSHOT=1`: write per-process counters to a snapshot every two seconds while lookups continue.
+- `SBOX_FSPROXY_DIAG=1`: include hot paths, directories, and extensions in the snapshots. These can contain local paths.
 
 Each process logs to `game/logs/filesystem_proxy.log` whether the hooks went in. At a clean exit it also logs: the lookups by kind and outcome with their time, lookups per second since process start, and the caches' counters.
+
+`src/proxy.cpp` owns DLL forwarding, hooks, and diagnostics. `LookupCache` in `src/lookup_cache.cpp` owns the caches, their invalidation state, and volume watches. `src/path_key.h` contains the shared path normalization rules.
 
 ## Benches
 
 ### FileExists
 
-`build/fsproxy_bench.exe [dll] [iterations]` loads a filesystem DLL, adds 23 `GAME` search paths with the file in only the 19th (the layout from the issue's trace), and drives `IBaseFileSystem::FileExists`. It checks that names made in-process are seen at once: directory create, nested create, directory rename, and file create, copy, rename and hard link into a listed directory. It also checks that a directory or file made by another process is seen within 2 s. The vtable slots it uses (`IFileSystem` 11 = `AddSearchPath`, `IBaseFileSystem` 10 = `FileExists`) come from the `ccb1a704` build.
+`build/fsproxy_bench.exe [dll] [iterations]` loads a filesystem DLL, adds 23 `GAME` search paths with the file in only the 19th, and drives `IBaseFileSystem::FileExists`. It checks in-process creates, copies, renames, hard links and junction changes, and waits up to 2 s for each external change. Pass `0` iterations to run just the checks. The benchmark vtable slots (`IFileSystem` 11 = `AddSearchPath`, `IBaseFileSystem` 10 = `FileExists`) were verified against engine build `ccb1a704`; check them before using the benchmark on another build.
+
+The timings below predate the cache and watcher cleanup. They are historical measurements, not verification of the current build.
 
 Results on 2026-11-27, build `ccb1a704`, 5000 calls each:
 

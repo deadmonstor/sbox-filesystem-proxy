@@ -34,7 +34,9 @@ $backup = "$projectDir-coldbench-backup"
 # Untracked compiled files (*.*_c) under the project, relative paths. Tracked ones (shader_c in git) stay.
 function Get-CompiledFiles {
 	$tracked = @{}
-	foreach ($f in (& git -C $projectDir ls-files -- '*_c')) { $tracked[$f.Replace('/', '\')] = $true }
+	$paths = & git -C $projectDir -c core.quotepath=false ls-files -- '*_c'
+	if ($LASTEXITCODE -ne 0) { throw "Can't identify tracked compiled files in $projectDir; refusing to run cold." }
+	foreach ($f in $paths) { $tracked[$f.Replace('/', '\')] = $true }
 	Get-ChildItem $projectDir -Recurse -File -Filter '*.*_c' |
 		Where-Object { $_.FullName -notmatch '\\(\.git|\.sbox|obj|bin)\\' } |
 		ForEach-Object { $_.FullName.Substring($projectDir.Length + 1) } |

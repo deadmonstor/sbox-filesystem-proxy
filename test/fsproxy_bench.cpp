@@ -12,6 +12,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <cerrno>
+#include <climits>
+#include <cwchar>
+#include <iterator>
 #include <vector>
 
 using CreateInterfaceFn = void* ( * )( const char*, int* );
@@ -68,7 +72,9 @@ static void DeleteTree( const std::wstring& dir )
 			std::wstring name = fd.cFileName;
 			if ( name == L"." || name == L".." ) continue;
 			std::wstring child = dir + L"\\" + name;
-			if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) DeleteTree( child );
+			if ( ( fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) == 0 &&
+				( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) ) DeleteTree( child );
+			else if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) RemoveDirectoryW( child.c_str() );
 			else DeleteFileW( child.c_str() );
 		} while ( FindNextFileW( h, &fd ) );
 		FindClose( h );
@@ -83,10 +89,12 @@ static bool RunCmd( const std::wstring& command )
 	PROCESS_INFORMATION pi;
 	if ( !CreateProcessW( nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi ) )
 		return false;
-	WaitForSingleObject( pi.hProcess, INFINITE );
+	DWORD exitCode = 1;
+	bool succeeded = WaitForSingleObject( pi.hProcess, INFINITE ) == WAIT_OBJECT_0 &&
+		GetExitCodeProcess( pi.hProcess, &exitCode ) && exitCode == 0;
 	CloseHandle( pi.hThread );
 	CloseHandle( pi.hProcess );
-	return true;
+	return succeeded;
 }
 
 static double MicrosPerCall( const char* name, int iterations )
@@ -100,7 +108,19 @@ static double MicrosPerCall( const char* name, int iterations )
 int wmain( int argc, wchar_t** argv )
 {
 	std::wstring dll = argc > 1 ? argv[1] : L"C:\\path\\to\\game\\bin\\win64\\filesystem_stdio.dll";
-	int iterations = argc > 2 ? _wtoi( argv[2] ) : 20000;
+	int iterations = 20000;
+	if ( argc > 2 )
+	{
+		wchar_t* end;
+		errno = 0;
+		long value = wcstol( argv[2], &end, 10 );
+		if ( errno || end == argv[2] || *end || value < 0 || value > INT_MAX )
+		{
+			fputs( "iterations must be a non-negative integer (0 runs only the checks)\n", stderr );
+			return 2;
+		}
+		iterations = static_cast<int>( value );
+	}
 
 	std::wstring binDir = dll.substr( 0, dll.find_last_of( L"\\/" ) );
 	SetDllDirectoryW( binDir.c_str() );
@@ -126,10 +146,14 @@ int wmain( int argc, wchar_t** argv )
 	g_fileExists = reinterpret_cast<FileExistsFn>( ( *reinterpret_cast<void***>( g_base ) )[10] );
 
 	wchar_t temp[MAX_PATH];
-	GetTempPathW( MAX_PATH, temp );
+	DWORD tempLength = GetTempPathW( MAX_PATH, temp );
+	if ( tempLength == 0 || tempLength >= MAX_PATH ) return 2;
 	std::wstring root = std::wstring( temp ) + L"fsproxy_bench_" + std::to_wstring( GetCurrentProcessId() );
-	DeleteTree( root );
-	CreateDirectoryW( root.c_str(), nullptr );
+	if ( !CreateDirectoryW( root.c_str(), nullptr ) )
+	{
+		printf( "can't create benchmark directory %ls (error %lu)\n", root.c_str(), GetLastError() );
+		return 2;
+	}
 	std::wstring sp[kSearchPaths];
 	for ( int i = 0; i < kSearchPaths; i++ )
 	{
@@ -180,7 +204,8 @@ int wmain( int argc, wchar_t** argv )
 	char what[160];
 
 	Check( !Exists( "ext/x.txt" ), "other process: not there yet" );
-	RunCmd( L"mkdir \"" + sp[5] + L"\\ext\" && type nul > \"" + sp[5] + L"\\ext\\x.txt\"" );
+	Check( RunCmd( L"mkdir \"" + sp[5] + L"\\ext\" && type nul > \"" + sp[5] + L"\\ext\\x.txt\"" ),
+		"other process: created the file" );
 	double waited = waitFound( "ext/x.txt" );
 	snprintf( what, sizeof( what ), "other process: found %.1f ms after its mkdir returned", waited );
 	Check( waited >= 0, what );
@@ -207,28 +232,15 @@ int wmain( int argc, wchar_t** argv )
 	Check( Exists( "common/linked.hlsl" ), "listed directory, hard link: found right after CreateHardLinkW" );
 
 	Check( missThrice( "common/external.hlsl" ), "listed directory, other process: not there yet" );
-	RunCmd( L"type nul > \"" + common + L"external.hlsl\"" );
+	Check( RunCmd( L"type nul > \"" + common + L"external.hlsl\"" ), "listed directory, other process: wrote the file" );
 	waited = waitFound( "common/external.hlsl" );
 	snprintf( what, sizeof( what ), "listed directory, other process: found %.1f ms after it was written", waited );
 	Check( waited >= 0, what );
 
-	// A directory this process creates starts out as an empty listing.
+	// A newly created directory may have a speculative empty listing until the volume watch sees the create.
 	std::wstring fresh = sp[11] + L"\\fresh";
 	CreateDirectoryW( fresh.c_str(), nullptr );
-	uint64_t answeredBefore = 0;
-	if ( getStats )
-	{
-		Stats s = {};
-		getStats( &s );
-		answeredBefore = s.fastMisses;
-	}
 	Check( !Exists( "fresh/a.txt" ), "fresh directory: empty" );
-	if ( getStats )
-	{
-		Stats s = {};
-		getStats( &s );
-		Check( s.fastMisses > answeredBefore, "fresh directory: answered without touching its disk" );
-	}
 	Touch( fresh + L"\\a.txt" );
 	Check( Exists( "fresh/a.txt" ), "fresh directory: file found right after it's written" );
 	CreateDirectoryW( ( fresh + L"\\sub" ).c_str(), nullptr );
@@ -265,16 +277,29 @@ int wmain( int argc, wchar_t** argv )
 	Check( Exists( "junc/shared.hlsl" ), "junction: target's file found right after FSCTL_SET_REPARSE_POINT" );
 	RemoveDirectoryW( junction.c_str() ); // the junction itself, not the target's files
 
-	MicrosPerCall( "common/missing.hlsl", 1000 );
-	double miss = MicrosPerCall( "common/missing.hlsl", iterations );
-	double hit = MicrosPerCall( "common/shared.hlsl", iterations );
-	printf( "  FileExists over %d search paths: miss %.2f us, hit %.2f us (%d calls each)\n", kSearchPaths, miss, hit,
-		iterations );
+	if ( iterations )
+	{
+		MicrosPerCall( "common/missing.hlsl", iterations < 1000 ? iterations : 1000 );
+		double miss = MicrosPerCall( "common/missing.hlsl", iterations );
+		double hit = MicrosPerCall( "common/shared.hlsl", iterations );
+		printf( "  FileExists over %d search paths: miss %.2f us, hit %.2f us (%d calls each)\n", kSearchPaths, miss, hit,
+			iterations );
+	}
 
 	if ( getStats )
 	{
 		Stats s = {};
 		getStats( &s );
+		wchar_t mode[16] = {};
+		GetEnvironmentVariableW( L"SBOX_FSPROXY", mode, static_cast<DWORD>( std::size( mode ) ) );
+		if ( !s.enabled )
+			Check( s.hooksInstalled == 0 && s.fastMisses == 0, "forwarding: no hooks or cached answers" );
+		else if ( _wcsicmp( mode, L"count" ) == 0 )
+			Check( ( s.hooksInstalled & 1u ) && !( s.hooksInstalled & 16u ) && s.fastMisses == 0,
+				"counting: stat hook active, no mutation hooks or cached answers" );
+		else
+			Check( ( s.hooksInstalled & 17u ) == 17u && s.fastMisses > 0 && s.learned > 0,
+				"caching: stat and mutation hooks active, cached misses observed" );
 		printf( "  proxy: enabled=%u hooks=0x%x answered=%llu learned=%llu cached=%llu listings=%llu invalidations=%llu "
 			"resets=%llu\n", s.enabled, s.hooksInstalled, s.fastMisses, s.learned, s.entries, s.listings, s.invalidations,
 			s.volumeResets );

@@ -29,6 +29,10 @@
 #include <winternl.h>
 #include <MinHook.h>
 
+#include "lookup_cache.h"
+#include "path_key.h"
+#include "proxy_log.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
@@ -37,11 +41,8 @@
 #include <cstring>
 #include <map>
 #include <mutex>
-#include <set>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -58,27 +59,32 @@ static bool g_enabled = true;          // hooks installed
 static bool g_caching = true;          // false with SBOX_FSPROXY=count: hooks only time the lookups
 static bool g_diag = false;            // SBOX_FSPROXY_DIAG=1: also log where the disk lookups go
 static bool g_snapshot = false;        // SBOX_FSPROXY_SNAPSHOT=1 (or DIAG): rewrite a stats file every 2 s
-static std::atomic<bool> g_exiting;    // process detach: other threads may have died holding our locks
 static std::once_flag g_initOnce;
+
+// The native callbacks and watch threads live until process exit. The OS, not the CRT, reclaims the cache.
+static LookupCache& g_cache = *new LookupCache;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Log
 
-static void Log( const char* fmt, ... )
+void Log( const char* fmt, ... )
 {
 	wchar_t path[MAX_PATH];
 	if ( swprintf_s( path, L"%s..\\..\\logs\\filesystem_proxy.log", g_binDir ) < 0 ) return;
 
-	char line[1024];
+	char line[2048];
 	SYSTEMTIME t;
 	GetLocalTime( &t );
 	int n = snprintf( line, sizeof( line ), "%04d-%02d-%02d %02d:%02d:%02d [%lu] ", t.wYear, t.wMonth, t.wDay, t.wHour,
 		t.wMinute, t.wSecond, GetCurrentProcessId() );
+	if ( n < 0 || n >= static_cast<int>( sizeof( line ) ) - 2 ) return;
 	va_list args;
 	va_start( args, fmt );
-	n += vsnprintf( line + n, sizeof( line ) - n - 2, fmt, args );
+	const size_t capacity = sizeof( line ) - n - 1;
+	const int formatted = vsnprintf( line + n, capacity, fmt, args );
 	va_end( args );
-	if ( n < 0 || n > static_cast<int>( sizeof( line ) ) - 2 ) n = static_cast<int>( sizeof( line ) ) - 2;
+	if ( formatted < 0 ) return;
+	n += static_cast<int>( std::min( static_cast<size_t>( formatted ), capacity - 1 ) );
 	line[n++] = '\r';
 	line[n++] = '\n';
 
@@ -105,10 +111,9 @@ struct SboxFsProxyStats
 	uint64_t listings;      // directory listings cached right now
 };
 
-static std::atomic<uint64_t> g_fastMisses, g_learned, g_invalidations, g_volumeResets, g_listingsBuilt;
+static std::atomic<uint64_t> g_fastMisses;
 static std::atomic<uint64_t> g_lookups, g_lookupTicks;
-static std::atomic<size_t> g_missingCount, g_listingCount; // sizes of the caches below, readable without the lock
-static uint32_t g_hooksInstalled;
+static std::atomic<uint32_t> g_hooksInstalled;
 
 // Lookups per second since the process started, for the first two minutes: when startup's lookups end.
 constexpr int kTimelineSeconds = 120;
@@ -126,8 +131,12 @@ static std::atomic<uint64_t> g_outcomeCount[KindCount][OutcomeCount], g_outcomeT
 
 using CountMap = std::map<std::string, uint32_t, std::less<>>;
 static SRWLOCK g_diagLock = SRWLOCK_INIT;
-static CountMap g_diagNotFoundDirs, g_diagUnkeyedDirs, g_diagUnkeyedPaths, g_diagPathNotFoundDirs, g_diagFoundFiles,
-	g_diagFoundDirs, g_diagFoundExtensions;
+struct DiagnosticCounts
+{
+	CountMap notFoundDirs, unkeyedDirs, unkeyedPaths, pathNotFoundDirs, foundFiles, foundDirs, foundExtensions;
+};
+// At process exit worker threads may have been terminated mid-update. Never destroy their containers.
+static DiagnosticCounts* g_diagnostics;
 
 static void DiagCount( CountMap& m, std::string_view key )
 {
@@ -176,7 +185,7 @@ static void InitClock()
 // Appends a formatted line to `out`, or logs it when out is null.
 static void Emit( std::string* out, const char* fmt, ... )
 {
-	char line[1024];
+	char line[2048];
 	va_list args;
 	va_start( args, fmt );
 	int n = vsnprintf( line, sizeof( line ), fmt, args );
@@ -195,11 +204,11 @@ static void LogStats( std::string* out = nullptr )
 {
 	double ticksPerMs = static_cast<double>( g_qpcFrequency ) / 1000.0;
 
-	char line[kTimelineSeconds * 8];
+	char line[kTimelineSeconds * 11 + 1]; // a space and up to ten digits per uint32_t
 	int n = 0, last = -1;
 	for ( int i = 0; i < kTimelineSeconds; i++ )
 		if ( g_timeline[i].load() ) last = i;
-	for ( int i = 0; i <= last && n < static_cast<int>( sizeof( line ) ) - 8; i++ )
+	for ( int i = 0; i <= last; i++ )
 		n += snprintf( line + n, sizeof( line ) - n, "%s%u", i ? " " : "", g_timeline[i].load() );
 	line[n] = 0;
 	Emit( out, "lookups per second since process start: %s", n ? line : "(none)" );
@@ -217,7 +226,7 @@ static void LogStats( std::string* out = nullptr )
 		if ( n ) Emit( out, "%s:%s", kKindNames[kind], line );
 	}
 
-	if ( g_diag )
+	if ( out && g_diagnostics )
 	{
 		auto top = [out]( const char* what, const CountMap& m ) {
 			std::vector<std::pair<uint32_t, const std::string*>> sorted;
@@ -227,16 +236,15 @@ static void LogStats( std::string* out = nullptr )
 			for ( size_t i = 0; i < sorted.size() && i < 40; i++ )
 				Emit( out, "  %6u  %s", sorted[i].first, sorted[i].second->c_str() );
 		};
-		bool locked = !g_exiting.load(); // at exit the other threads are gone, maybe holding the lock
-		if ( locked ) AcquireSRWLockShared( &g_diagLock );
-		top( "file-not-found by directory", g_diagNotFoundDirs );
-		top( "not-keyable by directory", g_diagUnkeyedDirs );
-		top( "not-keyable paths", g_diagUnkeyedPaths );
-		top( "path-not-found by directory", g_diagPathNotFoundDirs );
-		top( "found, most looked-up files", g_diagFoundFiles );
-		top( "found by directory", g_diagFoundDirs );
-		top( "found by extension", g_diagFoundExtensions );
-		if ( locked ) ReleaseSRWLockShared( &g_diagLock );
+		AcquireSRWLockShared( &g_diagLock );
+		top( "file-not-found by directory", g_diagnostics->notFoundDirs );
+		top( "not-keyable by directory", g_diagnostics->unkeyedDirs );
+		top( "not-keyable paths", g_diagnostics->unkeyedPaths );
+		top( "path-not-found by directory", g_diagnostics->pathNotFoundDirs );
+		top( "found, most looked-up files", g_diagnostics->foundFiles );
+		top( "found by directory", g_diagnostics->foundDirs );
+		top( "found by extension", g_diagnostics->foundExtensions );
+		ReleaseSRWLockShared( &g_diagLock );
 	}
 }
 
@@ -261,8 +269,9 @@ static DWORD WINAPI SnapshotThread( void* )
 			1000.0 * static_cast<double>( g_lookupTicks.load() ) / static_cast<double>( g_qpcFrequency ),
 			g_fastMisses.load() );
 		Emit( &text, "cache: %llu missing directories learned (%zu cached), %llu directories listed (%zu cached), "
-			"%llu invalidations, %llu volume resets", g_learned.load(), g_missingCount.load(), g_listingsBuilt.load(),
-			g_listingCount.load(), g_invalidations.load(), g_volumeResets.load() );
+			"%llu invalidations, %llu volume resets", g_cache.Stats().learned.load(), g_cache.Stats().missingCount.load(),
+			g_cache.Stats().listingsBuilt.load(), g_cache.Stats().listingCount.load(), g_cache.Stats().invalidations.load(),
+			g_cache.Stats().volumeResets.load() );
 		HANDLE h = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
 			nullptr );
 		if ( h == INVALID_HANDLE_VALUE ) continue;
@@ -270,751 +279,6 @@ static DWORD WINAPI SnapshotThread( void* )
 		WriteFile( h, text.data(), static_cast<DWORD>( text.size() ), &n, nullptr );
 		CloseHandle( h );
 	}
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Path keys
-//
-// A key is a lowercase ASCII absolute path with backslashes and no trailing slash: "c:\example\libraries\x\assets".
-
-constexpr size_t kMaxPath = 1024;
-constexpr int kMaxDepth = 64;
-constexpr int kMaxName = 256;
-
-struct Key
-{
-	char buf[kMaxPath];
-	int ends[kMaxDepth]; // ends[i]: length of the prefix that ends with directory component i
-	int n = 0;           // components in buf
-	int drive = -1;      // 0 = a:
-	size_t len = 0;
-	char name[kMaxName]; // the last component when it isn't keyed, lowercased, if it's a plain name
-	int nameLen = -1;    // -1: no name, or not one a listing can answer for (wildcards, ~, device names...)
-};
-
-enum class Norm
-{
-	Ok,
-	NotLocal,    // no drive letter: relative, UNC, device path. Never cached.
-	Unsupported, // a drive path we won't key (non-ASCII, 8.3 name, dot components, too long)
-};
-
-template <typename C>
-static inline bool IsSep( C c, bool verbatim )
-{
-	return c == '\\' || ( !verbatim && c == '/' );
-}
-
-static inline char LowerAscii( unsigned c )
-{
-	return static_cast<char>( c >= 'A' && c <= 'Z' ? c + 32 : c );
-}
-
-static inline bool IsPlainChar( unsigned c )
-{
-	return c >= 0x20 && c < 0x80 && c != ':' && c != '*' && c != '?' && c != '"' && c != '<' && c != '>' &&
-		c != '|' && c != '~' && c != '\\' && c != '/';
-}
-
-// CON, PRN, AUX, NUL, COM0-9, LPT0-9 (with any extension) and CONIN$/CONOUT$ open devices, not files.
-static bool IsDeviceName( const char* name, int len )
-{
-	int base = 0;
-	while ( base < len && name[base] != '.' && name[base] != ' ' ) base++;
-	std::string_view b( name, base );
-	if ( b == "con" || b == "prn" || b == "aux" || b == "nul" || b == "conin$" || b == "conout$" ) return true;
-	return base == 4 && ( b.substr( 0, 3 ) == "com" || b.substr( 0, 3 ) == "lpt" ) && b[3] >= '0' && b[3] <= '9';
-}
-
-// Lowercases a file name a directory listing can answer for into out; -1 if it isn't one.
-template <typename C>
-static int PlainName( const C* p, size_t len, char* out )
-{
-	if ( len == 0 || len >= kMaxName ) return -1;
-	for ( size_t i = 0; i < len; i++ )
-	{
-		unsigned c = static_cast<unsigned>( p[i] );
-		if constexpr ( sizeof( C ) == 1 ) c &= 0xff;
-		if ( !IsPlainChar( c ) ) return -1;
-		out[i] = LowerAscii( c );
-	}
-	if ( out[len - 1] == '.' || out[len - 1] == ' ' ) return -1; // Windows strips these: "a." is "a"
-	if ( IsDeviceName( out, static_cast<int>( len ) ) ) return -1;
-	return static_cast<int>( len );
-}
-
-// keyLast: the last component is a directory and goes into the key (create/rename targets). Otherwise it's the
-// file or search pattern being looked up: only its parents are keyed, and the name itself goes in k.name.
-template <typename C>
-static Norm Normalize( const C* p, Key& k, bool keyLast )
-{
-	k.n = 0;
-	k.len = 0;
-	k.drive = -1;
-	k.nameLen = -1;
-	if ( !p ) return Norm::NotLocal;
-
-	size_t i = 0;
-	bool verbatim = false;
-	if ( p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\' )
-	{
-		verbatim = true;
-		i = 4;
-	}
-
-	unsigned d = static_cast<unsigned>( p[i] ) | 0x20;
-	if ( d < 'a' || d > 'z' || p[i + 1] != ':' || !IsSep( p[i + 2], verbatim ) ) return Norm::NotLocal;
-	k.drive = static_cast<int>( d - 'a' );
-	k.buf[0] = static_cast<char>( d );
-	k.buf[1] = ':';
-	size_t len = 2;
-	i += 3;
-
-	for ( ;; )
-	{
-		while ( IsSep( p[i], verbatim ) ) i++;
-		if ( !p[i] ) break;
-
-		size_t start = i;
-		while ( p[i] && !IsSep( p[i], verbatim ) )
-		{
-			if ( verbatim && p[i] == '/' ) return Norm::Unsupported;
-			i++;
-		}
-		size_t clen = i - start;
-		size_t next = i;
-		while ( IsSep( p[next], verbatim ) ) next++;
-		bool last = p[next] == 0;
-
-		if ( ( clen == 1 && p[start] == '.' ) || ( clen == 2 && p[start] == '.' && p[start + 1] == '.' ) )
-			return Norm::Unsupported;
-
-		if ( last && !keyLast )
-		{
-			k.nameLen = PlainName( p + start, clen, k.name );
-			break;
-		}
-
-		if ( len + 1 + clen >= kMaxPath || k.n >= kMaxDepth ) return Norm::Unsupported;
-		C tail = p[i - 1];
-		if ( tail == '.' || tail == ' ' ) return Norm::Unsupported; // Windows strips these: "dir." is "dir"
-
-		k.buf[len++] = '\\';
-		for ( size_t c = start; c < i; c++ )
-		{
-			unsigned ch = static_cast<unsigned>( p[c] );
-			if constexpr ( sizeof( C ) == 1 ) ch &= 0xff;
-			if ( !IsPlainChar( ch ) ) return Norm::Unsupported;
-			k.buf[len++] = LowerAscii( ch );
-		}
-		k.ends[k.n++] = static_cast<int>( len );
-		i = next;
-	}
-
-	k.len = len;
-	k.buf[len] = 0;
-	return Norm::Ok;
-}
-
-static int ToWideVerbatim( std::string_view key, bool trailingSlash, wchar_t* out, size_t cap )
-{
-	if ( key.size() + 7 > cap ) return 0;
-	int n = 0;
-	for ( wchar_t c : { L'\\', L'\\', L'?', L'\\' } ) out[n++] = c;
-	for ( char c : key ) out[n++] = static_cast<wchar_t>( c );
-	if ( trailingSlash ) out[n++] = L'\\';
-	out[n] = 0;
-	return n;
-}
-
-static std::string_view ParentOf( std::string_view key )
-{
-	size_t slash = key.rfind( '\\' );
-	return slash == std::string_view::npos ? std::string_view() : key.substr( 0, slash );
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// The caches
-
-constexpr size_t kMaxMissing = 200000;
-constexpr size_t kMaxVerdicts = 50000;
-constexpr size_t kMaxNamesPerListing = 50000;
-constexpr size_t kMaxListedNames = 2000000;
-constexpr uint32_t kListAfterMisses = 2;   // list a directory once this many names were missing from it
-constexpr uint32_t kUnlistable = 0xffffffff;
-
-struct NameHash
-{
-	using is_transparent = void;
-	size_t operator()( std::string_view s ) const noexcept { return std::hash<std::string_view>{}( s ); }
-};
-using NameSet = std::unordered_set<std::string, NameHash, std::equal_to<>>;
-
-static SRWLOCK g_lock = SRWLOCK_INIT;
-static std::set<std::string, std::less<>> g_missing;                      // directories known not to exist
-static std::unordered_set<std::string_view, NameHash> g_missingIndex;     // the same strings, for lookups
-static std::map<std::string, NameSet, std::less<>> g_listings;           // directory -> every name in it
-static std::unordered_map<std::string_view, NameSet*, NameHash> g_listingIndex; // the same, for lookups
-static size_t g_listedNames;
-static std::map<std::string, uint32_t, std::less<>> g_dirMisses;          // names found missing per directory
-static std::map<std::string, bool, std::less<>> g_dirOk;                  // existing directory -> cacheable
-static std::atomic<uint64_t> g_generation;
-
-static bool StartsWithDir( std::string_view s, std::string_view prefix )
-{
-	return s.size() >= prefix.size() && s.compare( 0, prefix.size(), prefix ) == 0 &&
-		( s.size() == prefix.size() || s[prefix.size()] == '\\' );
-}
-
-static std::string_view KeyOf( const std::string& s ) { return s; }
-template <typename V>
-static std::string_view KeyOf( const std::pair<const std::string, V>& p ) { return p.first; }
-
-// Erases every key that is `prefix` or below it, calling onErase first. g_lock held exclusively.
-template <typename M, typename F>
-static size_t EraseUnder( M& m, std::string_view prefix, F onErase )
-{
-	size_t erased = 0;
-	for ( auto it = m.lower_bound( prefix ); it != m.end(); )
-	{
-		std::string_view s = KeyOf( *it );
-		if ( s.compare( 0, prefix.size(), prefix ) != 0 ) break; // past every key starting with prefix
-		if ( !StartsWithDir( s, prefix ) )
-		{
-			++it;
-			continue;
-		}
-		onErase( *it );
-		it = m.erase( it );
-		erased++;
-	}
-	return erased;
-}
-
-template <typename M>
-static size_t EraseUnder( M& m, std::string_view prefix )
-{
-	return EraseUnder( m, prefix, []( auto& ) {} );
-}
-
-static size_t EraseMissingUnder( std::string_view prefix )
-{
-	return EraseUnder( g_missing, prefix, []( const std::string& s ) { g_missingIndex.erase( s ); } );
-}
-
-static size_t EraseListingsUnder( std::string_view prefix )
-{
-	return EraseUnder( g_listings, prefix, []( auto& entry ) {
-		g_listedNames -= entry.second.size();
-		g_listingIndex.erase( entry.first );
-	} );
-}
-
-static void ClearListings()
-{
-	g_listings.clear();
-	g_listingIndex.clear();
-	g_listedNames = 0;
-}
-
-static NameSet* FindListing( std::string_view dir )
-{
-	auto it = g_listingIndex.find( dir );
-	return it == g_listingIndex.end() ? nullptr : it->second;
-}
-
-// g_lock held exclusively.
-static void SetListing( std::string_view dir, NameSet&& names )
-{
-	if ( g_listedNames + names.size() > kMaxListedNames ) ClearListings();
-	auto it = g_listings.find( dir );
-	if ( it == g_listings.end() ) it = g_listings.emplace( std::string( dir ), NameSet() ).first;
-	g_listedNames -= it->second.size();
-	it->second = std::move( names );
-	g_listedNames += it->second.size();
-	g_listingIndex[it->first] = &it->second;
-}
-
-static void UpdateCounts()
-{
-	g_missingCount.store( g_missing.size() );
-	g_listingCount.store( g_listings.size() );
-}
-
-enum class Origin
-{
-	Own,      // this process created, renamed or linked it, or changed what it is (reparse point, case sensitivity)
-	OwnDir,   // this process just created this directory, so it's empty
-	Watcher,  // the volume watch saw the name appear: another process, or the echo of one of ours
-};
-
-// Names this process made in the last couple of seconds, so the watch's echo of them is skipped instead of throwing
-// away what the in-process hook already brought up to date (a fresh directory's listing, mostly).
-static std::unordered_map<std::string, uint64_t, NameHash, std::equal_to<>> g_recentOwn;
-constexpr uint64_t kEchoWindowMs = 2000;
-
-// The parent directory of each recent appearance, by generation: a directory created a moment ago only gets an empty
-// listing if nothing appeared in it in between. Written under g_lock.
-struct RecentAppearance
-{
-	uint64_t generation;
-	size_t parentHash;
-};
-constexpr uint64_t kRecentAppearances = 256;
-static RecentAppearance g_recentAppearances[kRecentAppearances];
-
-// True if nothing appeared in `dir` between generations `from` and `to` (exclusive), as far as the ring still knows.
-static bool NothingAppearedIn( std::string_view dir, uint64_t from, uint64_t to )
-{
-	if ( to - from > kRecentAppearances ) return false;
-	size_t hash = NameHash{}( dir );
-	for ( uint64_t g = from; g < to; g++ )
-	{
-		const RecentAppearance& recent = g_recentAppearances[g % kRecentAppearances];
-		if ( recent.generation != g || recent.parentHash == hash ) return false; // unknown (volume reset), or a child
-	}
-	return true;
-}
-
-// A file or directory now exists at `key`: created there, or renamed or linked there. Drops what that could
-// contradict (missing-directory entries, listings and verdicts at or under it) and adds the name to its directory's
-// listing, which stays exact. A directory this process just created gets an empty listing straight away when its
-// parent is cacheable, so lookups under it never touch the disk. genBefore: g_generation before the create call;
-// if anything else appeared since, a child may already exist and the fresh listing is skipped.
-static void OnNameAppeared( std::string_view key, Origin origin, uint64_t genBefore = 0 )
-{
-	if ( g_exiting.load( std::memory_order_relaxed ) )
-	{
-		g_generation.fetch_add( 1 );
-		return;
-	}
-
-	AcquireSRWLockExclusive( &g_lock );
-	uint64_t now = GetTickCount64();
-	if ( origin == Origin::Watcher )
-	{
-		auto own = g_recentOwn.find( key );
-		bool echo = own != g_recentOwn.end() && now - own->second < kEchoWindowMs;
-		if ( own != g_recentOwn.end() ) g_recentOwn.erase( own );
-		if ( echo )
-		{
-			ReleaseSRWLockExclusive( &g_lock );
-			return;
-		}
-	}
-	else
-	{
-		if ( g_recentOwn.size() >= 100000 ) g_recentOwn.clear();
-		g_recentOwn.insert_or_assign( std::string( key ), now );
-	}
-	// Bumped under the lock, after the echo check: echoes change nothing, and the ring needs each appearance's parent.
-	uint64_t previous = g_generation.fetch_add( 1 );
-	std::string_view parent = ParentOf( key );
-	g_recentAppearances[previous % kRecentAppearances] = { previous, NameHash{}( parent ) };
-
-	size_t erased = EraseMissingUnder( key ) + EraseListingsUnder( key );
-	EraseUnder( g_dirOk, key );
-	if ( NameSet* names = FindListing( parent ) )
-	{
-		if ( names->emplace( key.substr( parent.size() + 1 ) ).second ) g_listedNames++;
-	}
-	if ( origin == Origin::OwnDir && NothingAppearedIn( key, genBefore, previous ) )
-	{
-		if ( g_dirOk.size() >= kMaxVerdicts ) g_dirOk.clear();
-		auto ok = g_dirOk.find( parent );
-		if ( ok != g_dirOk.end() && ok->second )
-		{
-			g_dirOk.emplace( std::string( key ), true ); // a plain directory in a cacheable one is cacheable
-			SetListing( key, NameSet() );
-		}
-	}
-	UpdateCounts();
-	ReleaseSRWLockExclusive( &g_lock );
-	if ( erased ) g_invalidations.fetch_add( 1, std::memory_order_relaxed );
-}
-
-// drive < 0: every volume.
-static void InvalidateVolume( int drive )
-{
-	g_generation.fetch_add( 1 );
-	if ( g_exiting.load( std::memory_order_relaxed ) ) return;
-
-	AcquireSRWLockExclusive( &g_lock );
-	if ( drive < 0 )
-	{
-		g_missing.clear();
-		g_missingIndex.clear();
-		ClearListings();
-		g_dirOk.clear();
-	}
-	else
-	{
-		char root[3] = { static_cast<char>( 'a' + drive ), ':', 0 };
-		EraseMissingUnder( root );
-		EraseListingsUnder( root );
-		EraseUnder( g_dirOk, root );
-	}
-	UpdateCounts();
-	ReleaseSRWLockExclusive( &g_lock );
-	g_volumeResets.fetch_add( 1, std::memory_order_relaxed );
-}
-
-enum class Answer { None, PathNotFound, FileNotFound };
-
-static Answer CachedAnswer( const Key& k )
-{
-	if ( k.n == 0 ) return Answer::None;
-	bool missing = g_missingCount.load( std::memory_order_relaxed ) != 0;
-	bool listings = g_listingCount.load( std::memory_order_relaxed ) != 0;
-	if ( !missing && !listings ) return Answer::None;
-
-	Answer answer = Answer::None;
-	AcquireSRWLockShared( &g_lock );
-	// Each directory in the path: known missing, or absent from its parent's listing.
-	for ( int i = k.n - 1; i >= 0 && answer == Answer::None; i-- )
-	{
-		std::string_view dir( k.buf, static_cast<size_t>( k.ends[i] ) );
-		if ( missing && g_missingIndex.contains( dir ) )
-		{
-			answer = Answer::PathNotFound;
-		}
-		else if ( listings && i > 0 )
-		{
-			std::string_view parent( k.buf, static_cast<size_t>( k.ends[i - 1] ) );
-			NameSet* names = FindListing( parent );
-			if ( names && !names->contains( dir.substr( parent.size() + 1 ) ) ) answer = Answer::PathNotFound;
-		}
-	}
-	// The name itself, absent from its directory's listing.
-	if ( answer == Answer::None && listings && k.nameLen > 0 )
-	{
-		NameSet* names = FindListing( std::string_view( k.buf, static_cast<size_t>( k.ends[k.n - 1] ) ) );
-		if ( names && !names->contains( std::string_view( k.name, k.nameLen ) ) ) answer = Answer::FileNotFound;
-	}
-	ReleaseSRWLockShared( &g_lock );
-	return answer;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Volume watches
-
-enum : int { VolNone, VolStarting, VolArmed, VolFailed };
-
-struct Volume
-{
-	std::atomic<int> state { VolNone };
-	HANDLE armed = nullptr;
-};
-
-static Volume g_volumes[26];
-static SRWLOCK g_volumeLock = SRWLOCK_INIT;
-
-static void OnVolumeEvent( int drive, const FILE_NOTIFY_INFORMATION* info )
-{
-	char key[kMaxPath];
-	key[0] = static_cast<char>( 'a' + drive );
-	key[1] = ':';
-	size_t len = 2;
-	size_t chars = info->FileNameLength / sizeof( WCHAR );
-	if ( chars == 0 || len + 1 + chars >= kMaxPath )
-	{
-		InvalidateVolume( drive );
-		return;
-	}
-	key[len++] = '\\';
-	for ( size_t i = 0; i < chars; i++ )
-	{
-		unsigned c = info->FileName[i];
-		if ( c >= 0x80 )
-		{
-			// NTFS may fold a non-ASCII name onto an ASCII one; don't guess.
-			InvalidateVolume( drive );
-			return;
-		}
-		key[len++] = LowerAscii( c );
-	}
-	OnNameAppeared( std::string_view( key, len ), Origin::Watcher );
-}
-
-static DWORD WINAPI VolumeWatchThread( void* arg )
-{
-	int drive = static_cast<int>( reinterpret_cast<intptr_t>( arg ) );
-	Volume& vol = g_volumes[drive];
-	wchar_t root[] = L"\\\\?\\A:\\";
-	root[4] = static_cast<wchar_t>( L'A' + drive );
-
-	HANDLE dir = CreateFileW( root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr );
-	HANDLE event = CreateEventW( nullptr, TRUE, FALSE, nullptr );
-	// DWORD-aligned as ReadDirectoryChangesW requires. File names change far more often than directory names.
-	constexpr DWORD kBufferBytes = 256 * 1024;
-	auto* buffer = static_cast<DWORD*>( HeapAlloc( GetProcessHeap(), 0, kBufferBytes ) );
-	DWORD error = 0;
-
-	if ( dir == INVALID_HANDLE_VALUE || !event || !buffer ) error = GetLastError();
-	for ( bool first = true; !error; first = false )
-	{
-		OVERLAPPED ov = {};
-		ov.hEvent = event;
-		ResetEvent( event );
-		if ( !ReadDirectoryChangesW( dir, buffer, kBufferBytes, TRUE,
-			FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &ov, nullptr ) )
-		{
-			error = GetLastError();
-			break;
-		}
-		if ( first )
-		{
-			vol.state.store( VolArmed );
-			SetEvent( vol.armed );
-		}
-
-		DWORD bytes = 0;
-		if ( !GetOverlappedResult( dir, &ov, &bytes, TRUE ) )
-		{
-			DWORD e = GetLastError();
-			InvalidateVolume( drive );
-			if ( e == ERROR_NOTIFY_ENUM_DIR ) continue; // overflow: too many changes to list
-			error = e;
-			break;
-		}
-		if ( bytes == 0 )
-		{
-			InvalidateVolume( drive );
-			continue;
-		}
-
-		auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>( buffer );
-		for ( ;; )
-		{
-			// Only names appearing matter; a name that went away is just looked up for real.
-			if ( info->Action == FILE_ACTION_ADDED || info->Action == FILE_ACTION_RENAMED_NEW_NAME )
-				OnVolumeEvent( drive, info );
-			if ( !info->NextEntryOffset ) break;
-			info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(
-				reinterpret_cast<const BYTE*>( info ) + info->NextEntryOffset );
-		}
-	}
-
-	vol.state.store( VolFailed );
-	InvalidateVolume( drive );
-	SetEvent( vol.armed );
-	Log( "watch on %c: stopped (error %lu); nothing on it is cached any more", 'A' + drive, error );
-	if ( dir != INVALID_HANDLE_VALUE ) CloseHandle( dir );
-	if ( event ) CloseHandle( event );
-	if ( buffer ) HeapFree( GetProcessHeap(), 0, buffer );
-	return 0;
-}
-
-// True once changes on the volume are being watched. The first call per volume starts the watch and waits for it.
-static bool EnsureVolumeWatched( int drive )
-{
-	Volume& vol = g_volumes[drive];
-	int state = vol.state.load();
-	if ( state == VolArmed ) return true;
-	if ( state == VolFailed ) return false;
-
-	AcquireSRWLockExclusive( &g_volumeLock );
-	if ( vol.state.load() == VolNone )
-	{
-		wchar_t root[] = L"A:\\";
-		root[0] = static_cast<wchar_t>( L'A' + drive );
-		vol.armed = CreateEventW( nullptr, TRUE, FALSE, nullptr );
-		HANDLE thread = nullptr;
-		if ( GetDriveTypeW( root ) == DRIVE_FIXED && vol.armed )
-		{
-			vol.state.store( VolStarting );
-			thread = CreateThread( nullptr, 64 * 1024, VolumeWatchThread, reinterpret_cast<void*>( intptr_t( drive ) ),
-				STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr );
-		}
-		if ( thread ) CloseHandle( thread );
-		else vol.state.store( VolFailed );
-	}
-	ReleaseSRWLockExclusive( &g_volumeLock );
-
-	// Bounded in case we're inside the loader lock and the new thread can't start yet.
-	if ( vol.state.load() == VolStarting ) WaitForSingleObject( vol.armed, 2000 );
-	return vol.state.load() == VolArmed;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Learning
-
-// An existing directory whose children we can key: no link, SUBST or 8.3 name in its path (the final path matches),
-// and neither it nor any parent is case-sensitive. `dir` is a key ("d:" for the root).
-static bool DirIsCacheable( std::string_view dir )
-{
-	AcquireSRWLockShared( &g_lock );
-	auto it = g_dirOk.find( dir );
-	int known = it == g_dirOk.end() ? -1 : it->second;
-	ReleaseSRWLockShared( &g_lock );
-	if ( known >= 0 ) return known != 0;
-
-	bool isRoot = dir.size() == 2;
-	bool ok = false;
-	wchar_t wide[kMaxPath + 8];
-	if ( ToWideVerbatim( dir, isRoot, wide, std::size( wide ) ) )
-	{
-		HANDLE h = CreateFileW( wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-			nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr );
-		if ( h == INVALID_HANDLE_VALUE ) return false; // don't remember: may be transient
-
-		wchar_t final[kMaxPath + 8];
-		DWORD n = GetFinalPathNameByHandleW( h, final, static_cast<DWORD>( std::size( final ) ),
-			FILE_NAME_NORMALIZED | VOLUME_NAME_DOS );
-		FILE_CASE_SENSITIVE_INFO cs = {};
-		bool caseSensitive = GetFileInformationByHandleEx( h, FileCaseSensitiveInfo, &cs, sizeof( cs ) ) &&
-			( cs.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR );
-		CloseHandle( h );
-
-		const wchar_t* f = final;
-		if ( n >= 4 && wcsncmp( f, L"\\\\?\\", 4 ) == 0 )
-		{
-			f += 4;
-			n -= 4;
-		}
-		size_t expect = dir.size() + ( isRoot ? 1 : 0 );
-		ok = !caseSensitive && n == expect;
-		for ( size_t i = 0; ok && i < dir.size(); i++ )
-			ok = f[i] < 0x80 && LowerAscii( f[i] ) == dir[i];
-	}
-
-	if ( ok && !isRoot ) ok = DirIsCacheable( ParentOf( dir ) );
-
-	AcquireSRWLockExclusive( &g_lock );
-	if ( g_dirOk.size() >= kMaxVerdicts ) g_dirOk.clear();
-	g_dirOk.emplace( std::string( dir ), ok );
-	ReleaseSRWLockExclusive( &g_lock );
-	return ok;
-}
-
-// The OS said ERROR_PATH_NOT_FOUND for k's file: some parent is missing. Find the first missing one and cache it.
-static void LearnMissingDir( const Key& k )
-{
-	if ( k.n == 0 || !EnsureVolumeWatched( k.drive ) ) return;
-	uint64_t generation = g_generation.load();
-
-	// Walk up from the parent to the nearest directory that exists.
-	int existing = -2;
-	for ( int i = k.n - 1; i >= 0; i-- )
-	{
-		wchar_t wide[kMaxPath + 8];
-		if ( !ToWideVerbatim( std::string_view( k.buf, k.ends[i] ), false, wide, std::size( wide ) ) ) break;
-		DWORD attr = GetFileAttributesW( wide );
-		if ( attr != INVALID_FILE_ATTRIBUTES )
-		{
-			if ( ( attr & FILE_ATTRIBUTE_DIRECTORY ) && i < k.n - 1 ) existing = i;
-			break; // parent exists after all (a race), or a file is in the way: nothing to cache
-		}
-		DWORD e = GetLastError();
-		if ( e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND ) break;
-		if ( i == 0 ) existing = -1; // the drive root
-	}
-	if ( existing < -1 ) return;
-
-	std::string_view parent( k.buf, existing < 0 ? 2 : k.ends[existing] );
-	std::string_view missing( k.buf, k.ends[existing + 1] );
-	if ( !DirIsCacheable( parent ) ) return;
-
-	AcquireSRWLockExclusive( &g_lock );
-	if ( g_generation.load() == generation )
-	{
-		if ( g_missing.size() >= kMaxMissing )
-		{
-			g_missing.clear();
-			g_missingIndex.clear();
-		}
-		auto [it, added] = g_missing.emplace( missing );
-		if ( added )
-		{
-			g_missingIndex.insert( *it );
-			g_learned.fetch_add( 1, std::memory_order_relaxed );
-		}
-		UpdateCounts();
-	}
-	ReleaseSRWLockExclusive( &g_lock );
-}
-
-// Every name in `dir`, lowercased. False if it can't be listed, has a non-ASCII name, or is too big.
-static bool ListDirectory( std::string_view dir, NameSet& names )
-{
-	wchar_t pattern[kMaxPath + 8];
-	int n = ToWideVerbatim( dir, true, pattern, std::size( pattern ) - 1 );
-	if ( !n ) return false;
-	pattern[n++] = L'*';
-	pattern[n] = 0;
-
-	WIN32_FIND_DATAW fd;
-	HANDLE h = FindFirstFileExW( pattern, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
-		FIND_FIRST_EX_LARGE_FETCH );
-	if ( h == INVALID_HANDLE_VALUE ) return false;
-
-	bool ok = true;
-	do
-	{
-		const wchar_t* s = fd.cFileName;
-		if ( s[0] == L'.' && ( !s[1] || ( s[1] == L'.' && !s[2] ) ) ) continue;
-		char name[MAX_PATH];
-		size_t len = 0;
-		for ( ; s[len] && ok; len++ )
-		{
-			ok = s[len] < 0x80;
-			name[len] = LowerAscii( s[len] );
-		}
-		if ( !ok || names.size() >= kMaxNamesPerListing )
-		{
-			ok = false;
-			break;
-		}
-		names.emplace( name, len );
-	} while ( FindNextFileW( h, &fd ) );
-	FindClose( h );
-	return ok;
-}
-
-// The OS said ERROR_FILE_NOT_FOUND for k's file: its directory exists. List the directory once enough of its names
-// were looked up and missing.
-static void LearnListing( const Key& k )
-{
-	if ( k.n == 0 || k.nameLen <= 0 ) return;
-	std::string_view dir( k.buf, k.ends[k.n - 1] );
-
-	AcquireSRWLockExclusive( &g_lock );
-	uint32_t misses = 0;
-	if ( !FindListing( dir ) )
-	{
-		if ( g_dirMisses.size() >= kMaxVerdicts ) g_dirMisses.clear();
-		auto [it, added] = g_dirMisses.try_emplace( std::string( dir ), 0 );
-		if ( it->second != kUnlistable ) misses = ++it->second;
-	}
-	ReleaseSRWLockExclusive( &g_lock );
-	if ( misses < kListAfterMisses || !EnsureVolumeWatched( k.drive ) ) return;
-
-	uint64_t generation = g_generation.load();
-	NameSet names;
-	bool listed = DirIsCacheable( dir ) && ListDirectory( dir, names );
-
-	AcquireSRWLockExclusive( &g_lock );
-	if ( !listed )
-	{
-		auto it = g_dirMisses.find( dir );
-		if ( it != g_dirMisses.end() ) it->second = kUnlistable;
-	}
-	else if ( g_generation.load() == generation )
-	{
-		SetListing( dir, std::move( names ) );
-		g_listingsBuilt.fetch_add( 1, std::memory_order_relaxed );
-		UpdateCounts();
-	}
-	ReleaseSRWLockExclusive( &g_lock );
-}
-
-static void Learn( const Key& k, DWORD error )
-{
-	DWORD savedError = GetLastError();
-	if ( error == ERROR_PATH_NOT_FOUND ) LearnMissingDir( k );
-	else if ( error == ERROR_FILE_NOT_FOUND ) LearnListing( k );
-	SetLastError( savedError );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1041,11 +305,11 @@ static FindFirstFileExWFn Real_FindFirstFileExW;
 static DWORD Answered( LookupTimer& timer, bool keyed, const Key& k )
 {
 	if ( !g_caching || !keyed ) return 0;
-	Answer answer = CachedAnswer( k );
-	if ( answer == Answer::None ) return 0;
+	const auto answer = g_cache.CachedAnswer( k );
+	if ( answer == LookupCache::Answer::None ) return 0;
 	g_fastMisses.fetch_add( 1, std::memory_order_relaxed );
 	timer.outcome = OutCache;
-	DWORD error = answer == Answer::PathNotFound ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND;
+	DWORD error = answer == LookupCache::Answer::PathNotFound ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND;
 	SetLastError( error );
 	return error;
 }
@@ -1065,9 +329,9 @@ static void AfterDisk( LookupTimer& timer, bool lookup, bool keyed, bool found, 
 {
 	timer.outcome = !lookup ? OutWrite : keyed ? OutcomeOf( found, error ) : OutUnkeyed;
 	if ( !lookup ) return;
-	if ( g_caching && keyed && !found ) Learn( k, error );
-	if ( !g_diag || !raw ) return;
-
+	if ( g_caching && keyed && !found ) g_cache.Learn( k, error );
+	if ( !g_diagnostics || !raw ) return;
+	const DWORD savedError = GetLastError();
 	char path[kMaxPath];
 	size_t len = 0, lastSep = 0;
 	for ( ; raw[len] && len < kMaxPath - 1; len++ )
@@ -1080,18 +344,19 @@ static void AfterDisk( LookupTimer& timer, bool lookup, bool keyed, bool found, 
 	std::string_view p( path, len ), dir = p.substr( 0, lastSep );
 	if ( !keyed )
 	{
-		DiagCount( g_diagUnkeyedDirs, dir );
-		DiagCount( g_diagUnkeyedPaths, p );
+		DiagCount( g_diagnostics->unkeyedDirs, dir );
+		DiagCount( g_diagnostics->unkeyedPaths, p );
 	}
-	else if ( timer.outcome == OutFileNotFound ) DiagCount( g_diagNotFoundDirs, dir );
-	else if ( timer.outcome == OutPathNotFound ) DiagCount( g_diagPathNotFoundDirs, dir );
+	else if ( timer.outcome == OutFileNotFound ) DiagCount( g_diagnostics->notFoundDirs, dir );
+	else if ( timer.outcome == OutPathNotFound ) DiagCount( g_diagnostics->pathNotFoundDirs, dir );
 	else if ( found )
 	{
-		DiagCount( g_diagFoundFiles, p );
-		DiagCount( g_diagFoundDirs, dir );
+		DiagCount( g_diagnostics->foundFiles, p );
+		DiagCount( g_diagnostics->foundDirs, dir );
 		size_t dot = p.rfind( '.' );
-		DiagCount( g_diagFoundExtensions, dot != std::string_view::npos && dot > lastSep ? p.substr( dot ) : "(none)" );
+		DiagCount( g_diagnostics->foundExtensions, dot != std::string_view::npos && dot > lastSep ? p.substr( dot ) : "(none)" );
 	}
+	SetLastError( savedError );
 }
 
 // CBaseFileSystem's FS_stat, once per search path.
@@ -1164,14 +429,16 @@ static HANDLE WINAPI Hook_FindFirstFileExW( LPCWSTR pattern, FINDEX_INFO_LEVELS 
 // ---------------------------------------------------------------------------------------------------------------------
 // Hooks on ntdll: every create, rename and link in the process, and changes that make a directory stop being plain
 
+using Origin = LookupCache::Origin;
+
 // A file or directory now exists at `path` (a Win32 path, maybe \\?\-prefixed), made by this process.
-static void OnCreated( const wchar_t* path, Origin origin = Origin::Own, uint64_t genBefore = 0 )
+static void OnCreated( const wchar_t* path, Origin origin = Origin::Mutation, uint64_t genBefore = 0 )
 {
 	Key k;
 	Norm norm = Normalize( path, k, true );
-	if ( norm == Norm::Ok && k.n > 0 ) OnNameAppeared( std::string_view( k.buf, k.len ), origin, genBefore );
-	else if ( norm == Norm::Unsupported ) InvalidateVolume( k.drive );
-	else g_generation.fetch_add( 1 ); // UNC, device or relative path: never cached
+	if ( norm == Norm::Ok && k.n > 0 ) g_cache.OnNameAppeared( std::string_view( k.buf, k.len ), origin, genBefore );
+	else if ( norm == Norm::Unsupported ) g_cache.InvalidateVolume( k.drive );
+	else g_cache.FenceUnknownMutation();
 }
 
 // opened: the path the handle was opened by, not where a link or junction in it leads.
@@ -1185,7 +452,7 @@ static bool FinalPath( HANDLE h, wchar_t* out, size_t cap, size_t& len, bool ope
 
 // A name given to NtCreateFile or in FILE_RENAME/LINK_INFORMATION: \??\D:\x, \Device\..., or relative to `root`.
 // Bare names (no root, no prefix) are resolved by the caller.
-static void OnNtNameCreated( HANDLE root, const wchar_t* name, size_t chars, Origin origin = Origin::Own,
+static void OnNtNameCreated( HANDLE root, const wchar_t* name, size_t chars, Origin origin = Origin::Mutation,
 	uint64_t genBefore = 0 )
 {
 	wchar_t path[kMaxPath];
@@ -1194,7 +461,7 @@ static void OnNtNameCreated( HANDLE root, const wchar_t* name, size_t chars, Ori
 	{
 		if ( !FinalPath( root, path, std::size( path ), len ) )
 		{
-			InvalidateVolume( -1 );
+			g_cache.InvalidateVolume( -1 );
 			return;
 		}
 		path[len++] = L'\\';
@@ -1206,18 +473,18 @@ static void OnNtNameCreated( HANDLE root, const wchar_t* name, size_t chars, Ori
 	}
 	else if ( chars >= 8 && wcsncmp( name, L"\\Device\\", 8 ) == 0 )
 	{
-		InvalidateVolume( -1 ); // a volume by device name: rare, and we don't map it back to a letter
+		g_cache.InvalidateVolume( -1 ); // a volume by device name: rare, and we don't map it back to a letter
 		return;
 	}
 	else
 	{
-		g_generation.fetch_add( 1 ); // other namespaces (pipes, mailslots) never hold cached paths
+		g_cache.FenceUnknownMutation();
 		return;
 	}
 
 	if ( len + chars >= std::size( path ) )
 	{
-		InvalidateVolume( -1 );
+		g_cache.InvalidateVolume( -1 );
 		return;
 	}
 	memcpy( path + len, name, chars * sizeof( wchar_t ) );
@@ -1248,7 +515,7 @@ static NTSTATUS NTAPI Hook_NtCreateFile( PHANDLE handle, ACCESS_MASK access, POB
 	PIO_STATUS_BLOCK io, PLARGE_INTEGER allocation, ULONG fileAttributes, ULONG share, ULONG disposition, ULONG options,
 	PVOID ea, ULONG eaLength )
 {
-	uint64_t genBefore = g_generation.load();
+	const uint64_t genBefore = g_cache.Generation();
 	NTSTATUS status = Real_NtCreateFile( handle, access, attributes, io, allocation, fileAttributes, share, disposition,
 		options, ea, eaLength );
 	if ( disposition == kDispositionOpen || disposition == kDispositionOverwrite || status < 0 || !io ||
@@ -1260,9 +527,9 @@ static NTSTATUS NTAPI Hook_NtCreateFile( PHANDLE handle, ACCESS_MASK access, POB
 	if ( attributes && attributes->ObjectName && attributes->ObjectName->Buffer )
 		OnNtNameCreated( attributes->RootDirectory, attributes->ObjectName->Buffer,
 			attributes->ObjectName->Length / sizeof( wchar_t ),
-			( options & kDirectoryFile ) ? Origin::OwnDir : Origin::Own, genBefore );
+			( options & kDirectoryFile ) ? Origin::CreatedDirectory : Origin::Mutation, genBefore );
 	else
-		InvalidateVolume( -1 );
+		g_cache.InvalidateVolume( -1 );
 	SetLastError( savedError );
 	t_inHook = false;
 	return status;
@@ -1286,7 +553,7 @@ static NTSTATUS NTAPI Hook_NtSetInformationFile( HANDLE file, PIO_STATUS_BLOCK i
 		// A rename: the handle now names the destination, however the new name was given. A directory that changed
 		// case sensitivity: nothing cached under it can be trusted.
 		if ( FinalPath( file, path, std::size( path ), len ) ) OnCreated( path );
-		else InvalidateVolume( -1 );
+		else g_cache.InvalidateVolume( -1 );
 	}
 	else
 	{
@@ -1296,14 +563,14 @@ static NTSTATUS NTAPI Hook_NtSetInformationFile( HANDLE file, PIO_STATUS_BLOCK i
 		ULONG nameBytes = length >= 20 ? *reinterpret_cast<const ULONG*>( bytes + 16 ) : 0;
 		auto* name = reinterpret_cast<const wchar_t*>( bytes + 20 );
 		size_t chars = nameBytes / sizeof( wchar_t );
-		if ( length < 20 || nameBytes > length - 20 ) InvalidateVolume( -1 );
+		if ( length < 20 || nameBytes > length - 20 ) g_cache.InvalidateVolume( -1 );
 		else if ( root || ( chars && name[0] == L'\\' ) ) OnNtNameCreated( root, name, chars );
 		else if ( FinalPath( file, path, std::size( path ), len ) )
 		{
 			// A bare name: in the same directory as the file.
 			wchar_t* slash = wcsrchr( path, L'\\' );
 			size_t dirLen = slash ? static_cast<size_t>( slash - path ) + 1 : 0;
-			if ( !slash || dirLen + chars >= std::size( path ) ) InvalidateVolume( -1 );
+			if ( !slash || dirLen + chars >= std::size( path ) ) g_cache.InvalidateVolume( -1 );
 			else
 			{
 				memcpy( path + dirLen, name, chars * sizeof( wchar_t ) );
@@ -1311,7 +578,7 @@ static NTSTATUS NTAPI Hook_NtSetInformationFile( HANDLE file, PIO_STATUS_BLOCK i
 				OnCreated( path );
 			}
 		}
-		else InvalidateVolume( -1 );
+		else g_cache.InvalidateVolume( -1 );
 	}
 	SetLastError( savedError );
 	t_inHook = false;
@@ -1333,7 +600,7 @@ static NTSTATUS NTAPI Hook_NtFsControlFile( HANDLE file, HANDLE event, PVOID apc
 	wchar_t path[kMaxPath];
 	size_t len;
 	if ( FinalPath( file, path, std::size( path ), len, true ) ) OnCreated( path );
-	else InvalidateVolume( -1 );
+	else g_cache.InvalidateVolume( -1 );
 	SetLastError( savedError );
 	t_inHook = false;
 	return status;
@@ -1384,14 +651,18 @@ static bool HookApi( const wchar_t* module, const char* name, F hook, F* origina
 static void InstallHooks()
 {
 	// Lookups are only cached once in-process creates invalidate synchronously; without that, take nothing.
-	bool invalidation = MH_Initialize() == MH_OK &&
-		HookApi( L"ntdll", "NtCreateFile", &Hook_NtCreateFile, &Real_NtCreateFile ) &&
-		HookApi( L"ntdll", "NtSetInformationFile", &Hook_NtSetInformationFile, &Real_NtSetInformationFile ) &&
-		HookApi( L"ntdll", "NtFsControlFile", &Hook_NtFsControlFile, &Real_NtFsControlFile ) &&
-		MH_EnableHook( MH_ALL_HOOKS ) == MH_OK;
+	bool invalidation = false;
+	if ( g_caching && MH_Initialize() == MH_OK )
+	{
+		invalidation = HookApi( L"ntdll", "NtCreateFile", &Hook_NtCreateFile, &Real_NtCreateFile ) &&
+			HookApi( L"ntdll", "NtSetInformationFile", &Hook_NtSetInformationFile, &Real_NtSetInformationFile ) &&
+			HookApi( L"ntdll", "NtFsControlFile", &Hook_NtFsControlFile, &Real_NtFsControlFile ) &&
+			MH_EnableHook( MH_ALL_HOOKS ) == MH_OK;
+		if ( !invalidation ) MH_Uninitialize();
+	}
 
 	bool stat = false, create = false, fopen = false, find = false;
-	if ( invalidation )
+	if ( !g_caching || invalidation )
 	{
 		HMODULE tier0 = GetModuleHandleW( L"tier0.dll" );
 		HMODULE kernel32 = GetModuleHandleW( L"kernel32.dll" );
@@ -1404,10 +675,11 @@ static void InstallHooks()
 		find = PatchImport( g_original, kernel32, "FindFirstFileExW", &Hook_FindFirstFileExW, &Real_FindFirstFileExW );
 	}
 
-	g_hooksInstalled = ( stat ? 1u : 0u ) | ( create ? 2u : 0u ) | ( fopen ? 4u : 0u ) | ( find ? 8u : 0u ) |
+	const uint32_t hooks = ( stat ? 1u : 0u ) | ( create ? 2u : 0u ) | ( fopen ? 4u : 0u ) | ( find ? 8u : 0u ) |
 		( invalidation ? 16u : 0u );
+	g_hooksInstalled.store( hooks );
 	Log( "cache %s: FioGetBaseFileInfo=%d FioCreateFile=%d V_fopenUTF8=%d FindFirstFileExW=%d invalidation=%d",
-		g_hooksInstalled & 15 ? ( g_caching ? "on" : "off, counting only (SBOX_FSPROXY=count)" ) : "OFF (hooks failed)",
+		hooks & 15 ? ( g_caching ? "on" : "off, counting only (SBOX_FSPROXY=count)" ) : "OFF (hooks failed)",
 		stat, create, fopen, find, invalidation );
 }
 
@@ -1422,11 +694,18 @@ static void InstallHooks()
 
 static void Init()
 {
+	// The IAT and ntdll detours keep pointing here, and the watch threads live until process exit.
+	HMODULE pinned;
+	if ( !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+		reinterpret_cast<LPCWSTR>( &Init ), &pinned ) )
+		Fatal( L"could not pin the proxy for the lifetime of the process." );
+
 	wchar_t path[MAX_PATH];
 	if ( swprintf_s( path, L"%sfilesystem_stdio_original.dll", g_binDir ) < 0 ) Fatal( L"path too long" );
 	g_original = LoadLibraryExW( path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH );
 	if ( !g_original ) Fatal( L"filesystem_stdio_original.dll could not be loaded." );
 
+	if ( g_enabled && g_diag ) g_diagnostics = new DiagnosticCounts;
 	if ( g_enabled ) InstallHooks();
 	else Log( "cache off (SBOX_FSPROXY=0 or -nofsproxy): forwarding only" );
 	if ( g_enabled && g_snapshot )
@@ -1453,13 +732,14 @@ extern "C" void* ProxyResolve( int index )
 extern "C" void SboxFsProxy_GetStats( SboxFsProxyStats* out )
 {
 	out->fastMisses = g_fastMisses.load();
-	out->learned = g_learned.load();
-	out->invalidations = g_invalidations.load();
-	out->volumeResets = g_volumeResets.load();
-	out->entries = g_missingCount.load();
+	const auto& stats = g_cache.Stats();
+	out->learned = stats.learned.load();
+	out->invalidations = stats.invalidations.load();
+	out->volumeResets = stats.volumeResets.load();
+	out->entries = stats.missingCount.load();
 	out->enabled = g_enabled;
-	out->hooksInstalled = g_hooksInstalled;
-	out->listings = g_listingCount.load();
+	out->hooksInstalled = g_hooksInstalled.load();
+	out->listings = stats.listingCount.load();
 }
 
 static void ReadConfig()
@@ -1477,7 +757,7 @@ static void ReadConfig()
 	g_snapshot = g_diag || ( n > 0 && n < std::size( diag ) && diag[0] == L'1' );
 }
 
-BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, LPVOID )
+BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, LPVOID reserved )
 {
 	if ( reason == DLL_PROCESS_ATTACH )
 	{
@@ -1490,15 +770,16 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, LPVOID )
 		ReadConfig();
 		InitClock();
 	}
-	else if ( reason == DLL_PROCESS_DETACH && g_original )
+	else if ( reason == DLL_PROCESS_DETACH && reserved && g_original )
 	{
-		g_exiting.store( true );
+		g_cache.BeginShutdown();
+		const auto& stats = g_cache.Stats();
 		LogStats();
 		Log( "exit: %llu lookups taking %.1f ms; %llu answered from the cache, %llu missing directories learned "
 			"(%zu cached), %llu directories listed (%zu cached), %llu invalidations, %llu volume resets",
 			g_lookups.load(), 1000.0 * static_cast<double>( g_lookupTicks.load() ) / static_cast<double>( g_qpcFrequency ),
-			g_fastMisses.load(), g_learned.load(), g_missingCount.load(), g_listingsBuilt.load(), g_listingCount.load(),
-			g_invalidations.load(), g_volumeResets.load() );
+			g_fastMisses.load(), stats.learned.load(), stats.missingCount.load(), stats.listingsBuilt.load(),
+			stats.listingCount.load(), stats.invalidations.load(), stats.volumeResets.load() );
 	}
 	return TRUE;
 }

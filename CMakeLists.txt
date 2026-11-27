@@ -21,7 +21,7 @@ FetchContent_Declare(minhook
 	GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(minhook)
 
-add_library(filesystem_proxy SHARED src/proxy.cpp src/thunks.asm src/exports.def src/version.rc)
+add_library(filesystem_proxy SHARED src/proxy.cpp src/lookup_cache.cpp src/thunks.asm src/exports.def src/version.rc)
 set_target_properties(filesystem_proxy PROPERTIES OUTPUT_NAME filesystem_stdio)
 target_link_libraries(filesystem_proxy PRIVATE minhook)
 target_compile_definitions(filesystem_proxy PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

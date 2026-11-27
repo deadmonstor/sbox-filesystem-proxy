@@ -1,34 +1,58 @@
-# Puts the proxy in place of game/bin/win64/filesystem_stdio.dll, keeping Valve's DLL as filesystem_stdio_original.dll.
-# Safe to rerun. Setup.bat restores the real filesystem_stdio.dll when its hash doesn't match the manifest; rerun this
-# afterwards and the restored DLL becomes the new original.
+# Installs or rolls back the proxy without overwriting the active DLL with a partial copy.
 param(
 	[string]$GameDir = "C:/path/to/game",
-	[string]$Proxy = (Join-Path $PSScriptRoot "build/filesystem_stdio.dll")
+	[string]$Proxy = (Join-Path $PSScriptRoot "build/filesystem_stdio.dll"),
+	[switch]$Uninstall
 )
 $ErrorActionPreference = "Stop"
+$GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
 
 $bin = Join-Path $GameDir "bin/win64"
 $live = Join-Path $bin "filesystem_stdio.dll"
 $original = Join-Path $bin "filesystem_stdio_original.dll"
 
 function Test-Proxy([string]$path) {
-	(Test-Path $path) -and ((Get-Item $path).VersionInfo.ProductName -eq "SboxFilesystemProxy")
+	(Test-Path -LiteralPath $path -PathType Leaf) -and ((Get-Item -LiteralPath $path).VersionInfo.ProductName -eq "SboxFilesystemProxy")
 }
 
-if (-not (Test-Path $Proxy)) { throw "$Proxy not found; run build.bat first." }
-if (-not (Test-Proxy $Proxy)) { throw "$Proxy isn't the proxy build." }
-if (-not (Test-Path $live)) { throw "$live not found; run Setup.bat in the engine checkout first." }
+function Publish-Dll([string]$source, [string]$destination) {
+	$stage = Join-Path $bin ("fsproxy-" + [guid]::NewGuid() + ".tmp")
+	try {
+		Copy-Item -LiteralPath $source -Destination $stage
+		if ([IO.File]::Exists($destination)) {
+			[IO.File]::Replace($stage, $destination, [NullString]::Value)
+		} else {
+			[IO.File]::Move($stage, $destination)
+		}
+	} finally {
+		if ([IO.File]::Exists($stage)) { Remove-Item -LiteralPath $stage }
+	}
+}
+
+if ($Uninstall) {
+	if ((Test-Path -LiteralPath $live -PathType Leaf) -and -not (Test-Proxy $live)) {
+		Write-Host "The live DLL is not the proxy; nothing to restore."
+		return
+	}
+	if (-not (Test-Path -LiteralPath $original -PathType Leaf) -or (Test-Proxy $original)) {
+		throw "No usable backup at $original; restore the engine's DLL with Setup.bat or Steam."
+	}
+	Publish-Dll $original $live
+	Write-Host "Restored $live"
+	return
+}
+
+if (-not (Test-Proxy $Proxy)) { throw "No proxy build at $Proxy; run build.bat -noinstall first." }
+if (-not (Test-Path -LiteralPath $live -PathType Leaf)) { throw "$live not found; restore the engine's DLL first." }
 
 if (Test-Proxy $live) {
-	if (-not (Test-Path $original)) { throw "The proxy is installed but $original is gone; run Setup.bat, then this again." }
+	if (-not (Test-Path -LiteralPath $original -PathType Leaf) -or (Test-Proxy $original)) {
+		throw "The proxy is installed but has no usable backup at $original; restore the engine's DLL first."
+	}
 } else {
-	Copy-Item $live $original -Force
+	Publish-Dll $live $original
 	Write-Host "Kept Valve's DLL as $original"
 }
 
-try {
-	Copy-Item $Proxy $live -Force
-} catch {
-	throw "Couldn't replace $live; close s&box and try again. ($_)"
-}
+Publish-Dll $Proxy $live
 Write-Host "Installed the filesystem proxy at $live"
