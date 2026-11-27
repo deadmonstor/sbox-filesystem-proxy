@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
-#include <iterator>
 #include <map>
 #include <vector>
 
@@ -13,10 +12,7 @@ namespace
 {
 	constexpr size_t LogLineCapacity = 2048;
 	constexpr DWORD SnapshotIntervalMs = 2000;
-	constexpr const char* KindNames[]{ "FioGetBaseFileInfo", "FioCreateFile", "V_fopenUTF8", "FindFirstFileExW" };
-	constexpr const char* OutcomeNames[]{ "cache", "found", "file-not-found", "path-not-found", "other", "not-keyable", "write" };
-	static_assert( std::size( KindNames ) == ProxyTelemetry::KindCount );
-	static_assert( std::size( OutcomeNames ) == ProxyTelemetry::OutcomeCount );
+	constexpr LookupMetrics::KindNames KindNames{ "FioGetBaseFileInfo", "FioCreateFile", "V_fopenUTF8", "FindFirstFileExW" };
 
 	using CountMap = std::map<std::string, uint32_t, std::less<>>;
 
@@ -36,6 +32,16 @@ namespace
 	{
 		const int length = vsnprintf( buffer, capacity, format, args );
 		return length > 0 ? std::min( static_cast<size_t>( length ), capacity - 1 ) : 0;
+	}
+
+	void AppendDiagnostic( std::string& out, const char* format, ... )
+	{
+		char line[LogLineCapacity];
+		va_list args;
+		va_start( args, format );
+		const size_t length = Format( line, sizeof( line ), format, args );
+		va_end( args );
+		if ( length ) out.append( line, length ).append( "\r\n" );
 	}
 
 	void WriteLogFile( const wchar_t* path, std::string_view text, DWORD access, DWORD share, DWORD disposition )
@@ -92,22 +98,11 @@ void ProxyTelemetry::Log( const char* format, ... ) const
 	WriteLogFile( logPath_, { line, length }, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_ALWAYS );
 }
 
-void ProxyTelemetry::Emit( std::string* out, const char* format, ... ) const
-{
-	char line[LogLineCapacity];
-	va_list args;
-	va_start( args, format );
-	const size_t length = Format( line, sizeof( line ), format, args );
-	va_end( args );
-	if ( !length ) return;
-
-	if ( !out ) Log( "%s", line );
-	else out->append( line, length ).append( "\r\n" );
-}
-
 template <typename Char>
 void ProxyTelemetry::RecordPathImpl( Outcome outcome, const Char* raw )
 {
+	using enum LookupMetrics::Outcome;
+
 	if ( !paths_ || !raw ) return;
 	const DWORD savedError = GetLastError();
 	char path[kMaxPath];
@@ -148,40 +143,40 @@ void ProxyTelemetry::RecordPathImpl( Outcome outcome, const Char* raw )
 void ProxyTelemetry::RecordPath( Outcome outcome, const char* path ) { RecordPathImpl( outcome, path ); }
 void ProxyTelemetry::RecordPath( Outcome outcome, const wchar_t* path ) { RecordPathImpl( outcome, path ); }
 
-void ProxyTelemetry::WriteReport( std::string* out ) const
+void ProxyTelemetry::WriteReport( std::string* out, const LookupCache& cache, uint64_t lookups ) const
 {
-	char line[TimelineSeconds * 11 + 1]; // one space and up to ten digits per second
-	int last = -1;
-	for ( int i = 0; i < TimelineSeconds; ++i )
-		if ( timeline_[i].load() ) last = i;
-	int length = 0;
-	for ( int i = 0; i <= last; ++i )
-		length += snprintf( line + length, sizeof( line ) - length, "%s%u", i ? " " : "", timeline_[i].load() );
-	Emit( out, "lookups per second since process start: %s", length ? line : "(none)" );
+	struct Output
+	{
+		const ProxyTelemetry& telemetry;
+		std::string* snapshot;
+	} output{ *this, out };
+	const LookupMetrics::LineSink sink{ &output, []( void* context, std::string_view line ) {
+		const auto& target = *static_cast<Output*>( context );
+		if ( target.snapshot ) target.snapshot->append( line ).append( "\r\n" );
+		else target.telemetry.Log( "%.*s", static_cast<int>( line.size() ), line.data() );
+	} };
 
 	const double msPerTick = 1000.0 / static_cast<double>( frequency_ );
-	for ( int kind = 0; kind < KindCount; ++kind )
-	{
-		length = 0;
-		for ( int outcome = 0; outcome < OutcomeCount; ++outcome )
-		{
-			const auto& counters = outcomes_[kind][outcome];
-			const auto count = counters.count.load();
-			if ( count ) length += snprintf( line + length, sizeof( line ) - length, "  %s %llu (%.1f ms)",
-				OutcomeNames[outcome], count, static_cast<double>( counters.ticks.load() ) * msPerTick );
-		}
-		if ( length ) Emit( out, "%s:%s", KindNames[kind], line );
-	}
+	metrics_.WriteBreakdown( KindNames, msPerTick, sink );
+	// A worker stopped at process detach could hold the path-count lock.
+	if ( out && paths_ ) WritePathReport( *out );
 
-	if ( !out || !paths_ ) return; // at process detach a stopped worker could hold the path-count lock
-	auto top = [this, out]( const char* label, const CountMap& map ) {
+	const auto& stats = cache.Stats();
+	metrics_.WriteSummary( out ? LookupMetrics::ReportType::Snapshot : LookupMetrics::ReportType::Exit, lookups,
+		msPerTick, { stats.learned.load(), stats.missingCount.load(), stats.listingsBuilt.load(),
+			stats.listingCount.load(), stats.invalidations.load(), stats.volumeResets.load() }, sink );
+}
+
+void ProxyTelemetry::WritePathReport( std::string& out ) const
+{
+	auto top = [&out]( const char* label, const CountMap& map ) {
 		std::vector<std::pair<uint32_t, const std::string*>> sorted;
 		sorted.reserve( map.size() );
 		for ( const auto& [key, count] : map ) sorted.emplace_back( count, &key );
 		std::sort( sorted.begin(), sorted.end(), []( const auto& a, const auto& b ) { return a.first > b.first; } );
-		Emit( out, "%s: %zu", label, sorted.size() );
+		AppendDiagnostic( out, "%s: %zu", label, sorted.size() );
 		for ( size_t i = 0; i < std::min<size_t>( 40, sorted.size() ); ++i )
-			Emit( out, "  %6u  %s", sorted[i].first, sorted[i].second->c_str() );
+			AppendDiagnostic( out, "  %6u  %s", sorted[i].first, sorted[i].second->c_str() );
 	};
 	AcquireSRWLockShared( &paths_->lock );
 	top( "file-not-found by directory", paths_->notFoundDirs );
@@ -215,28 +210,16 @@ void ProxyTelemetry::SnapshotLoop() const
 	for ( ;; )
 	{
 		Sleep( SnapshotIntervalMs );
-		const auto lookups = lookups_.load();
+		const auto lookups = metrics_.Lookups();
 		if ( lookups == written ) continue;
 		written = lookups;
 		text.clear();
-		WriteReport( &text );
-		Emit( &text, "total: %llu lookups taking %.1f ms, %llu answered from the cache", lookups,
-			1000.0 * static_cast<double>( lookupTicks_.load() ) / static_cast<double>( frequency_ ), FastMisses() );
-		const auto& stats = cache_->Stats();
-		Emit( &text, "cache: %llu missing directories learned (%zu cached), %llu directories listed (%zu cached), "
-			"%llu invalidations, %llu volume resets", stats.learned.load(), stats.missingCount.load(),
-			stats.listingsBuilt.load(), stats.listingCount.load(), stats.invalidations.load(), stats.volumeResets.load() );
+		WriteReport( &text, *cache_, lookups );
 		WriteLogFile( snapshotPath_, text, GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS );
 	}
 }
 
 void ProxyTelemetry::LogExit( const LookupCache& cache ) const
 {
-	WriteReport( nullptr );
-	const auto& stats = cache.Stats();
-	Log( "exit: %llu lookups taking %.1f ms; %llu answered from the cache, %llu missing directories learned "
-		"(%zu cached), %llu directories listed (%zu cached), %llu invalidations, %llu volume resets",
-		lookups_.load(), 1000.0 * static_cast<double>( lookupTicks_.load() ) / static_cast<double>( frequency_ ),
-		FastMisses(), stats.learned.load(), stats.missingCount.load(), stats.listingsBuilt.load(), stats.listingCount.load(),
-		stats.invalidations.load(), stats.volumeResets.load() );
+	WriteReport( nullptr, cache, metrics_.Lookups() );
 }

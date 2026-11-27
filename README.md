@@ -53,16 +53,18 @@ Each process logs to `game/logs/filesystem_proxy.log` whether the hooks went in.
 | Load and forward the native filesystem | `proxy.cpp`, `thunks.asm`, `exports.def` | ELF forwarding on Linux; Mach-O loader and signing on macOS |
 | Intercept lookups and in-process mutations | `filesystem_hooks.cpp` | Verify the shipped engine's imports and ABI before choosing an interception mechanism |
 | Normalize paths, probe the disk, and receive changes | `path_key.h`, `lookup_cache.cpp` | POSIX path semantics and platform-specific change delivery; async notifications alone cannot make new names visible immediately |
-| Report diagnostics | `proxy_telemetry.cpp` | Platform clock, process identity, and log I/O |
+| Read the clock and write diagnostics | `proxy_telemetry.cpp` | Platform clock, process identity, and log I/O |
 
 `src/negative_cache.cpp` owns the portable miss and listing indexes, generation tracking, and subtree invalidation. The backend supplies normalized paths and guards cache access while it learns from the disk and handles change notifications. `src/proxy_stats.h` shares the stats layout with the benchmark.
 
-Add a backend under `src/platform/linux` or `src/platform/macos` and select it in the root CMake file. Keep the platform headers and dependencies there. The cache has no virtual calls and can be tested without engine binaries:
+`src/lookup_metrics.cpp` formats lookup reports and owns the counters. Backends supply elapsed ticks, lookup names, and a destination for the report.
+
+Add a backend under `src/platform/linux` or `src/platform/macos` and select it in the root CMake file. Keep platform headers and dependencies there. The portable cache and telemetry tests need no engine binaries:
 
 ```sh
-cmake -S . -B out/cache-tests -DSBOX_PROXY_CACHE_ONLY=ON
-cmake --build out/cache-tests --config Release
-ctest --test-dir out/cache-tests -C Release --output-on-failure
+cmake -S . -B out/core-tests -DSBOX_PROXY_CORE_ONLY=ON
+cmake --build out/core-tests --config Release
+ctest --test-dir out/core-tests -C Release --output-on-failure
 ```
 
 ## Benches
