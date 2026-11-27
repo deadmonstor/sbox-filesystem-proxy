@@ -1,11 +1,4 @@
-# Before/after for sbox.exe starting to the menu, from the proxy's own counters. Each round launches the game twice:
-#   before  the proxy with SBOX_FSPROXY=count: Valve's lookups unchanged, every one counted and timed
-#   after   the proxy with the cache on
-# Each launch runs for $RunSec, then is closed through its window so the proxy logs, at exit: how many lookups it saw,
-# the time spent in them (summed over threads), and lookups per second since process start. "Lookups done" is the
-# second by which 99% of them had happened.
-# (data/startup-profile.json and the game log can't time this: this engine build never writes the profile, and the
-# log has no line for the menu being ready.) Results go to results/filesystem-proxy/<run-id>/. Close s&box first.
+# Reports when 99% of logged lookups have finished, not when the menu is ready.
 param(
 	[int]$Runs = 3,
 	[string]$GameDir = "C:/path/to/game",

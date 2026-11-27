@@ -1,9 +1,4 @@
-// Drives filesystem_stdio through its own interfaces: the #12042 case (one relative lookup across 23 GAME search
-// paths, the file in only one of them), checks that new directories are seen right away, and times FileExists.
-//
-//   fsproxy_bench [path to filesystem_stdio.dll or filesystem_stdio_original.dll] [iterations]
-//
-// Run it against both DLLs: the checks must pass on each, and the timings are the comparison.
+// Check and time #12042's 23-search-path lookup using either DLL.
 
 #include "proxy_stats.h"
 
@@ -27,7 +22,7 @@ using FileExistsFn = bool ( * )( void*, const char* name, const char* pathID );
 using GetStatsFn = void ( * )( SboxFsProxyStats* );
 
 constexpr int kSearchPaths = 23;
-constexpr int kHasCommon = 18; // like core/ in the issue's trace
+constexpr int kHasCommon = 18;
 
 static void* g_base;
 static FileExistsFn g_fileExists;
@@ -137,7 +132,7 @@ int wmain( int argc, wchar_t** argv )
 		return 2;
 	}
 
-	// Vtable slots from the ccb1a704 build (native symbols): IFileSystem::AddSearchPath, IBaseFileSystem::FileExists.
+	// Native vtable slots verified on engine build ccb1a704.
 	auto addSearchPath = reinterpret_cast<AddSearchPathFn>( ( *reinterpret_cast<void***>( fs ) )[11] );
 	g_fileExists = reinterpret_cast<FileExistsFn>( ( *reinterpret_cast<void***>( g_base ) )[10] );
 
@@ -206,7 +201,6 @@ int wmain( int argc, wchar_t** argv )
 	snprintf( what, sizeof( what ), "other process: found %.1f ms after its mkdir returned", waited );
 	Check( waited >= 0, what );
 
-	// Names missing from a directory that exists: the directory gets listed after a couple of misses.
 	std::wstring common = sp[kHasCommon] + L"\\common\\";
 	auto missThrice = []( const char* name ) { return !Exists( name ) && !Exists( name ) && !Exists( name ); };
 
@@ -233,7 +227,6 @@ int wmain( int argc, wchar_t** argv )
 	snprintf( what, sizeof( what ), "listed directory, other process: found %.1f ms after it was written", waited );
 	Check( waited >= 0, what );
 
-	// A newly created directory may have a speculative empty listing until the volume watch sees the create.
 	std::wstring fresh = sp[11] + L"\\fresh";
 	CreateDirectoryW( fresh.c_str(), nullptr );
 	Check( !Exists( "fresh/a.txt" ), "fresh directory: empty" );
@@ -243,7 +236,6 @@ int wmain( int argc, wchar_t** argv )
 	Touch( fresh + L"\\sub\\b.txt" );
 	Check( Exists( "fresh/sub/b.txt" ), "fresh directory: nested directory and file found" );
 
-	// A fresh directory turned into a junction: what's under it is the target's now.
 	std::wstring junction = sp[12] + L"\\junc";
 	CreateDirectoryW( junction.c_str(), nullptr );
 	Check( !Exists( "junc/shared.hlsl" ), "junction: empty before it's a junction" );

@@ -14,11 +14,11 @@ struct Key
 {
 	char buf[kMaxPath];
 	int ends[kMaxDepth]; // ends[i]: length of the prefix that ends with directory component i
-	int n = 0;           // components in buf
-	int drive = -1;      // 0 = a:
+	int n = 0;
+	int drive = -1;      // 0 = a:, -1 = no drive
 	size_t len = 0;
-	char name[kMaxName]; // the last component when it isn't keyed, lowercased, if it's a plain name
-	int nameLen = -1;    // -1: no name, or not one a listing can answer for (wildcards, ~, device names...)
+	char name[kMaxName]; // normalized lookup leaf
+	int nameLen = -1;    // -1: a listing cannot answer for this leaf
 };
 
 enum class Norm
@@ -55,7 +55,6 @@ inline bool IsDeviceName( const char* name, int len )
 	return base == 4 && ( b.substr( 0, 3 ) == "com" || b.substr( 0, 3 ) == "lpt" ) && b[3] >= '0' && b[3] <= '9';
 }
 
-// Lowercases a file name a directory listing can answer for into out; -1 if it isn't one.
 template <typename C>
 int PlainName( const C* p, size_t len, char* out )
 {
@@ -72,8 +71,7 @@ int PlainName( const C* p, size_t len, char* out )
 	return static_cast<int>( len );
 }
 
-// keyLast: the last component is a directory and goes into the key (create/rename targets). Otherwise it's the
-// file or search pattern being looked up: only its parents are keyed, and the name itself goes in k.name.
+// Include the leaf in the key for mutations; keep it separate for lookups.
 template <typename C>
 Norm Normalize( const C* p, Key& k, bool keyLast )
 {

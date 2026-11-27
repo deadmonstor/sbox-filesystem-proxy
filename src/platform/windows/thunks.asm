@@ -1,6 +1,4 @@
-; Export thunks. The original's exports have signatures we don't all know, so each thunk jumps to the original with
-; the caller's registers and stack untouched. The first call through any thunk loads the original (ProxyResolve), with
-; the argument registers saved around it.
+; Preserve argument registers around the lazy resolver, then tail-jump without needing the export's signature.
 
 EXTERN ProxyResolve:PROC
 EXTERN g_proxyTargets:QWORD
@@ -39,7 +37,7 @@ ENDM
 
 .code
 
-; Order matches kExportNames in proxy.cpp.
+; Order matches ExportNames in proxy.cpp.
 PROXY_THUNK ProxyThunk_CreateInterface, 0
 PROXY_THUNK ProxyThunk_BinaryProperties_GetValue, 1
 PROXY_THUNK ProxyThunk_GetResourceManifestCount, 2

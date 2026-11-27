@@ -10,7 +10,7 @@ constexpr size_t kMaxMissing = 200000;
 constexpr size_t kMaxVerdicts = 50000;
 constexpr size_t kMaxNamesPerListing = 50000;
 constexpr size_t kMaxListedNames = 2000000;
-constexpr uint32_t kListAfterMisses = 2;   // list a directory once this many names were missing from it
+constexpr uint32_t kListAfterMisses = 2;
 constexpr uint32_t kUnlistable = 0xffffffff;
 
 size_t LookupCache::EraseMissingUnder( std::string_view prefix )
@@ -72,7 +72,6 @@ bool LookupCache::NothingAppearedIn( std::string_view dir, uint64_t from, uint64
 	return true;
 }
 
-// Drop entries at or below the destination and add its name to the parent's listing.
 void LookupCache::OnNameAppeared( std::string_view key, Origin origin, uint64_t genBefore )
 {
 	if ( exiting_.load( std::memory_order_relaxed ) ) return;
@@ -146,7 +145,6 @@ LookupCache::Answer LookupCache::CachedAnswer( const Key& k )
 
 	Answer answer = Answer::None;
 	AcquireSRWLockShared( &lock_ );
-	// Each directory in the path: known missing, or absent from its parent's listing.
 	for ( int i = k.n - 1; i >= 0 && answer == Answer::None; i-- )
 	{
 		std::string_view dir( k.buf, static_cast<size_t>( k.ends[i] ) );
@@ -161,7 +159,6 @@ LookupCache::Answer LookupCache::CachedAnswer( const Key& k )
 			if ( names && !names->contains( dir.substr( parent.size() + 1 ) ) ) answer = Answer::PathNotFound;
 		}
 	}
-	// The name itself, absent from its directory's listing.
 	if ( answer == Answer::None && listings && k.nameLen > 0 )
 	{
 		NameSet* names = FindListing( std::string_view( k.buf, static_cast<size_t>( k.ends[k.n - 1] ) ) );
@@ -171,7 +168,6 @@ LookupCache::Answer LookupCache::CachedAnswer( const Key& k )
 	return answer;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // Volume watches
 
 
@@ -218,7 +214,7 @@ void LookupCache::WatchVolume( Volume& vol )
 	HANDLE dir = CreateFileW( root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
 		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr );
 	HANDLE event = CreateEventW( nullptr, TRUE, FALSE, nullptr );
-	// DWORD-aligned as ReadDirectoryChangesW requires. File names change far more often than directory names.
+	// ReadDirectoryChangesW requires DWORD alignment.
 	constexpr DWORD kBufferBytes = 256 * 1024;
 	auto* buffer = static_cast<DWORD*>( HeapAlloc( GetProcessHeap(), 0, kBufferBytes ) );
 	DWORD error = 0;
@@ -278,7 +274,6 @@ void LookupCache::WatchVolume( Volume& vol )
 	if ( buffer ) HeapFree( GetProcessHeap(), 0, buffer );
 }
 
-// True once changes on the volume are being watched. The first call per volume starts the watch and waits for it.
 bool LookupCache::EnsureVolumeWatched( int drive )
 {
 	Volume& vol = volumes_[drive];
@@ -311,7 +306,6 @@ bool LookupCache::EnsureVolumeWatched( int drive )
 	return vol.state.load() == VolArmed;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // Learning
 
 // An existing directory whose children we can key: no link, SUBST or 8.3 name in its path (the final path matches),
@@ -377,7 +371,6 @@ void LookupCache::LearnMissingDir( const Key& k )
 	if ( k.n == 0 || !EnsureVolumeWatched( k.drive ) ) return;
 	const uint64_t generation = Generation();
 
-	// Walk up from the parent to the nearest directory that exists.
 	int existing = -2;
 	for ( int i = k.n - 1; i >= 0; i-- )
 	{
@@ -418,7 +411,6 @@ void LookupCache::LearnMissingDir( const Key& k )
 	ReleaseSRWLockExclusive( &lock_ );
 }
 
-// Every name in `dir`, lowercased. False if it can't be listed, has a non-ASCII name, or is too big.
 bool LookupCache::ListDirectory( std::string_view dir, NameSet& names )
 {
 	wchar_t pattern[kMaxPath + 8];
@@ -456,8 +448,6 @@ bool LookupCache::ListDirectory( std::string_view dir, NameSet& names )
 	return ok && error == ERROR_NO_MORE_FILES;
 }
 
-// The OS said ERROR_FILE_NOT_FOUND for k's file: its directory exists. List the directory once enough of its names
-// were looked up and missing.
 void LookupCache::LearnListing( const Key& k )
 {
 	if ( k.n == 0 || k.nameLen <= 0 ) return;

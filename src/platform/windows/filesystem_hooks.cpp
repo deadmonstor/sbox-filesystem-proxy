@@ -10,8 +10,6 @@
 #include <cstring>
 #include <iterator>
 
-// ABI declarations for the vendor DLL's imports and the Windows mutation hooks.
-
 struct FioBaseFileInfo // tier0's FioBaseFileInfo_t, 0x20 bytes
 {
 	uint64_t fields[3];
@@ -70,8 +68,6 @@ static Outcome OutcomeOf( bool found, DWORD error )
 	return OutOther;
 }
 
-// After a lookup that went to disk: classify it, and learn from a miss. lookup: the call needs the file to exist;
-// writes and creates (createMode != 0, fopen "w"/"a") never use the caches.
 template <typename C>
 static void AfterDisk( LookupTimer& timer, bool lookup, bool keyed, bool found, DWORD error, const Key& k, const C* raw )
 {
@@ -81,7 +77,6 @@ static void AfterDisk( LookupTimer& timer, bool lookup, bool keyed, bool found, 
 	if ( hooks.telemetry->HasPathDiagnostics() ) hooks.telemetry->RecordPath( timer.outcome, raw );
 }
 
-// CBaseFileSystem's FS_stat, once per search path.
 static int Hook_FioGetBaseFileInfo( const char* path, FioBaseFileInfo* info, unsigned flags )
 {
 	LookupTimer timer( *hooks.telemetry, KindStat );
@@ -89,7 +84,6 @@ static int Hook_FioGetBaseFileInfo( const char* path, FioBaseFileInfo* info, uns
 	bool keyed = Normalize( path, k, false ) == Norm::Ok;
 	if ( DWORD error = Answered( timer, keyed, k ) )
 	{
-		// What tier0 does for a missing path.
 		memset( info, 0, sizeof( *info ) );
 		info->errorFlags = 0x40;
 		return static_cast<int>( error );
@@ -100,7 +94,6 @@ static int Hook_FioGetBaseFileInfo( const char* path, FioBaseFileInfo* info, uns
 	return result;
 }
 
-// FS_fopen for "rb", and VPK opens. createMode 0 opens an existing file.
 static int Hook_FioCreateFile( const char* path, int access, int share, int createMode, unsigned flags, void** handle )
 {
 	LookupTimer timer( *hooks.telemetry, KindOpen );
@@ -118,7 +111,6 @@ static int Hook_FioCreateFile( const char* path, int access, int share, int crea
 	return result;
 }
 
-// FS_fopen for other modes. Only reads ("r", "rb", "r+") need the file to exist.
 static void* Hook_V_fopenUTF8( const char* path, const char* mode )
 {
 	LookupTimer timer( *hooks.telemetry, KindFopen );
@@ -134,7 +126,7 @@ static void* Hook_V_fopenUTF8( const char* path, const char* mode )
 	return file;
 }
 
-// FindFirst/FindNext over search paths, through the CRT's _findfirst. Patterns only use the missing directories.
+// Wildcards can only short-circuit on a missing parent directory.
 static HANDLE WINAPI Hook_FindFirstFileExW( LPCWSTR pattern, FINDEX_INFO_LEVELS level, LPVOID data,
 	FINDEX_SEARCH_OPS op, LPVOID filter, DWORD flags )
 {
@@ -154,7 +146,6 @@ static HANDLE WINAPI Hook_FindFirstFileExW( LPCWSTR pattern, FINDEX_INFO_LEVELS 
 
 using Origin = LookupCache::Origin;
 
-// A file or directory now exists at `path` (a Win32 path, maybe \\?\-prefixed), made by this process.
 static void OnCreated( const wchar_t* path, Origin origin = Origin::Mutation, uint64_t genBefore = 0 )
 {
 	Key k;
@@ -275,8 +266,7 @@ static NTSTATUS NTAPI Hook_NtSetInformationFile( HANDLE file, PIO_STATUS_BLOCK i
 	size_t len;
 	if ( rename || caseSensitivity )
 	{
-		// A rename: the handle now names the destination, however the new name was given. A directory that changed
-		// case sensitivity: nothing cached under it can be trusted.
+		// A renamed handle resolves to the destination.
 		if ( FinalPath( file, path, std::size( path ), len ) ) OnCreated( path );
 		else hooks.cache->InvalidateVolume( -1 );
 	}
@@ -308,7 +298,6 @@ static NTSTATUS NTAPI Hook_NtSetInformationFile( HANDLE file, PIO_STATUS_BLOCK i
 	return status;
 }
 
-// A directory turned into a junction, symlink or mount point (or back): what's under it is somewhere else now.
 static NTSTATUS NTAPI Hook_NtFsControlFile( HANDLE file, HANDLE event, PVOID apc, PVOID apcContext, PIO_STATUS_BLOCK io,
 	ULONG code, PVOID input, ULONG inputLength, PVOID output, ULONG outputLength )
 {
@@ -327,7 +316,6 @@ static NTSTATUS NTAPI Hook_NtFsControlFile( HANDLE file, HANDLE event, PVOID apc
 
 // Hook installation
 
-// Points the IAT slot of `module` that currently holds `target` at `hook`.
 template <typename F>
 static bool PatchImport( HMODULE module, HMODULE from, const char* name, F hook, F& original )
 {

@@ -1,14 +1,5 @@
-# Before/after for sbox-dev.exe opening a project. Each round opens the editor twice:
-#   before  the proxy with SBOX_FSPROXY=count: Valve's lookups unchanged, every one counted and timed
-#   after   the proxy with the caches on
-# "Ready" is the "Bootstrap Init Done" line in logs/sbox-dev.log, which the engine logs once the project has loaded
-# (after IToolsDll.LoadProject), measured from process start. data/startup-profile.json would be better, but this
-# engine build never writes it. Stage times come from the editor's own log lines. The proxy's counters come from its
-# 2-second stats file (SBOX_FSPROXY_SNAPSHOT=1), since the editor is killed if it doesn't close by itself.
-# -Cold: before every launch, take away the project's compiled files (every untracked *_c under the project) and its
-# content build records (.sbox/build), so the editor compiles everything. The originals are moved to a sibling
-# "<project>-coldbench-backup" folder first and put back afterwards; what the runs compiled is deleted between runs.
-# Results go to results/filesystem-proxy/<run-id>/. Close s&box first.
+# Readiness comes from "Bootstrap Init Done"; counters come from snapshots because the editor may be killed.
+# -Cold moves untracked *_c files and .sbox/build to a sibling backup and deletes generated output between runs.
 param(
 	[Parameter(Mandatory)] [string]$Project,
 	[int]$Runs = 2,
