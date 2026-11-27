@@ -1,0 +1,8 @@
+LIBRARY filesystem_stdio
+EXPORTS
+	CreateInterface = ProxyThunk_CreateInterface
+	BinaryProperties_GetValue = ProxyThunk_BinaryProperties_GetValue
+	GetResourceManifestCount = ProxyThunk_GetResourceManifestCount
+	GetResourceManifests = ProxyThunk_GetResourceManifests
+	InstallSchemaBindings = ProxyThunk_InstallSchemaBindings
+	SboxFsProxy_GetStats
