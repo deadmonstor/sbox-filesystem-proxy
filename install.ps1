@@ -1,7 +1,7 @@
 # Installs or rolls back the proxy without overwriting the active DLL with a partial copy.
 param(
-	[string]$GameDir = "C:/path/to/game",
-	[string]$Proxy = (Join-Path $PSScriptRoot "build/filesystem_stdio.dll"),
+	[Parameter(Mandatory)] [string]$GameDir,
+	[string]$Proxy,
 	[switch]$Uninstall
 )
 $ErrorActionPreference = "Stop"
@@ -42,7 +42,8 @@ if ($Uninstall) {
 	return
 }
 
-if (-not (Test-Proxy $Proxy)) { throw "No proxy build at $Proxy; run build.bat -noinstall first." }
+if (-not $Proxy) { $Proxy = Join-Path $PSScriptRoot "build/filesystem_stdio.dll" }
+if (-not (Test-Proxy $Proxy)) { throw "No proxy build at $Proxy; run build.bat first." }
 if (-not (Test-Path -LiteralPath $live -PathType Leaf)) { throw "$live not found; restore the engine's DLL first." }
 
 if (Test-Proxy $live) {

@@ -1,4 +1,4 @@
-# filesystem_stdio proxy
+# s&box filesystem proxy
 
 An experimental Windows x64 lookup cache for [sbox-public #12042](https://github.com/Facepunch/sbox-public/issues/12042). The native filesystem resolves relative paths by trying each search path in order. Additional mounts make lookups more expensive, especially when an asset is missing.
 
@@ -25,10 +25,12 @@ External creates and renames can be missed until the watch delivers their notifi
 
 ## Use
 
+Build on Windows x64 with Visual Studio C++ tools, CMake, Ninja, and Git. Building does not install anything.
+
 ```bat
-build.bat -noinstall :: builds into build/ without touching the game
-powershell -File install.ps1 -GameDir D:\path\to\game
-uninstall.bat D:\path\to\game
+build.bat
+powershell -NoProfile -File install.ps1 -GameDir "C:\path\to\game"
+uninstall.bat "C:\path\to\game"
 ```
 
 Close s&box before installing or uninstalling. The installer stages copies before replacing the live DLL; uninstall only replaces a proxy or restores a missing DLL. `Setup.bat` or `SboxBuild build` can restore Valve's DLL. If that happens, rerunning the installer backs up the restored version before installing the proxy again. The proxy patches only imports it finds; compatible exports and native signatures are still required.
@@ -59,7 +61,7 @@ Each process logs to `game/logs/filesystem_proxy.log` whether the hooks went in.
 
 ### FileExists
 
-`build/fsproxy_bench.exe [dll] [iterations]` loads a filesystem DLL, adds 23 `GAME` search paths with the file in only the 19th, and drives `IBaseFileSystem::FileExists`. It checks in-process creates, copies, renames, hard links and junction changes, and waits up to 2 s for each external change. Pass `0` iterations to run just the checks. The benchmark vtable slots (`IFileSystem` 11 = `AddSearchPath`, `IBaseFileSystem` 10 = `FileExists`) were verified against engine build `ccb1a704`; check them before using the benchmark on another build.
+`build/fsproxy_bench.exe <dll> [iterations]` loads the specified filesystem DLL, adds 23 `GAME` search paths with the file in only the 19th, and drives `IBaseFileSystem::FileExists`. It checks in-process creates, copies, renames, hard links and junction changes, and waits up to 2 s for each external change. Pass `0` iterations to run just the checks. The benchmark vtable slots (`IFileSystem` 11 = `AddSearchPath`, `IBaseFileSystem` 10 = `FileExists`) were verified against engine build `ccb1a704`; check them before using the benchmark on another build.
 
 The timings below predate the cache and watcher cleanup. They are historical measurements, not verification of the current build.
 
@@ -74,9 +76,9 @@ All checks passed on both DLLs. A found file still costs one real stat (about 20
 
 ### sbox.exe to the menu
 
-`measure-startup.ps1 [-Runs 3]` launches the game alternately with `SBOX_FSPROXY=count` (before) and the caches on (after), 50 s each. It closes the game through its window and reads the proxy's exit log. The game can't time this itself: this engine build never writes `data/startup-profile.json`, and its log has no line for the menu being ready. Raw logs go to `results/filesystem-proxy/<run-id>/`.
+`measure-startup.ps1 -GameDir <path> [-Runs 3]` launches the game alternately with `SBOX_FSPROXY=count` (before) and the caches on (after), 50 s each. It closes the game through its window and reads the proxy's exit log. This measures when lookups finish, not when the menu is ready. New runs write logs to `out/benchmarks/<run-id>/`.
 
-Results on 2026-11-27, build `ccb1a704`, three runs each, medians (`results/filesystem-proxy/20261127-133630-startup`):
+Results on 2026-11-27, build `ccb1a704`, three runs each, medians:
 
 | sbox.exe start to menu | before | after |
 |---|---|---|
@@ -100,20 +102,20 @@ Lookup time drops 78%. Time to the menu doesn't measurably change: the later pha
 
 ### sbox-dev.exe opening a project
 
-`measure-editor.ps1 -Project <path.sbproj> [-Runs 2] [-Cold]` opens the editor alternately with `SBOX_FSPROXY=count` (before) and the caches on (after). "Ready" is the editor's `Bootstrap Init Done` log line, logged once the project has loaded, measured from process start. Counters come from the proxy's 2-second stats file (`SBOX_FSPROXY_SNAPSHOT=1`).
+`measure-editor.ps1 -GameDir <path> -Project <path.sbproj> [-Runs 2] [-Cold]` opens the editor alternately with `SBOX_FSPROXY=count` (before) and the caches on (after). Readiness is measured from process start to `Bootstrap Init Done`; proxy counters come from its 2-second stats snapshot. New runs write logs to `out/benchmarks/<run-id>/`.
 
 `-Cold` makes every launch compile everything. Before the first launch it moves the project's untracked `*_c` files and `.sbox/build` to `<project>-coldbench-backup`, deletes what each run compiled before the next run, and moves the originals back at the end, even if a run fails.
 
-Results on 2026-11-27 for `the sample project` ("Deposit Not Included": 25,616 assets, 2,889 compiled files):
+Results on 2026-11-27 for “Deposit Not Included” (25,616 assets, 2,889 compiled files):
 
 | sbox-dev.exe, project loaded | before | after |
 |---|---|---|
-| warm, 2 runs (`20261127-135711-editor-sample-project`) | 32.2 s, 32.5 s | 31.1 s, 31.3 s |
+| warm, 2 runs | 32.2 s, 32.5 s | 31.1 s, 31.3 s |
 | time in lookups, warm | 45.9 s, 33.7 s | 9.3 s, 7.9 s |
-| cold, 1 run (`20261127-140325-editor-sample-project`) | 126.8 s | about 114.8 s |
+| cold, 1 run | 126.8 s | about 114.8 s |
 | time in lookups, cold | 112.6 s | 27.1 s |
 | lookups, cold | 7,466,784 | 7,460,513 (7,108,664 from the caches) |
-| cold, with fresh-directory listings (`20261127-142441-editor-sample-project`) | 120.3 s | 109.0 s |
+| cold, with fresh-directory listings | 120.3 s | 109.0 s |
 | time in lookups, cold | 82.9 s | 23.4 s |
 | folder-doesn't-exist lookups that reach the disk, cold | 5,203,470 | 1,105 |
 
@@ -125,3 +127,7 @@ In the first cold "after" run, 105,000 folder-doesn't-exist lookups still reache
 
 - Files that exist: every open and stat of one goes to disk.
 - `sbox_tracy.dll` and the ETW exporter look for code in `filesystem_stdio`; Valve's code is now in `filesystem_stdio_original`.
+
+## License
+
+The proxy source is [MIT-licensed](LICENSE). MinHook retains its own license. This repository does not distribute the original engine DLL.

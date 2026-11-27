@@ -1,13 +1,14 @@
 # Reports when 99% of logged lookups have finished, not when the menu is ready.
 param(
 	[int]$Runs = 3,
-	[string]$GameDir = "C:/path/to/game",
+	[Parameter(Mandatory)] [string]$GameDir,
 	[int]$RunSec = 50
 )
 $ErrorActionPreference = "Stop"
+$GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
 
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss") + "-startup"
-$out = Join-Path $PSScriptRoot "../../results/filesystem-proxy/$runId"
+$out = Join-Path $PSScriptRoot "out/benchmarks/$runId"
 New-Item -ItemType Directory -Force $out | Out-Null
 $out = (Resolve-Path $out).Path
 $proxyLog = Join-Path $GameDir "logs/filesystem_proxy.log"

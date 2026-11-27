@@ -3,16 +3,17 @@
 param(
 	[Parameter(Mandatory)] [string]$Project,
 	[int]$Runs = 2,
-	[string]$GameDir = "C:/path/to/game",
+	[Parameter(Mandatory)] [string]$GameDir,
 	[int]$TimeoutSec = 900,
 	[switch]$Cold,
 	[ValidateSet("both", "before", "after")] [string]$Which = "both", # which side(s) each round runs
 	[switch]$Diag                                                     # SBOX_FSPROXY_DIAG=1: where lookups go
 )
 $ErrorActionPreference = "Stop"
+$GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
 
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss") + "-editor-" + [IO.Path]::GetFileNameWithoutExtension($Project)
-$out = Join-Path $PSScriptRoot "../../results/filesystem-proxy/$runId"
+$out = Join-Path $PSScriptRoot "out/benchmarks/$runId"
 New-Item -ItemType Directory -Force $out | Out-Null
 $out = (Resolve-Path $out).Path
 $editorLog = Join-Path $GameDir "logs/sbox-dev.log"

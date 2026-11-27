@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <climits>
 #include <cwchar>
+#include <filesystem>
 #include <iterator>
 #include <vector>
 
@@ -98,7 +99,18 @@ static double MicrosPerCall( const char* name, int iterations )
 
 int wmain( int argc, wchar_t** argv )
 {
-	std::wstring dll = argc > 1 ? argv[1] : L"C:\\path\\to\\game\\bin\\win64\\filesystem_stdio.dll";
+	if ( argc < 2 || argc > 3 )
+	{
+		fputs( "usage: fsproxy_bench <filesystem DLL> [iterations]\n", stderr );
+		return 2;
+	}
+	std::error_code pathError;
+	const auto dll = std::filesystem::absolute( argv[1], pathError );
+	if ( pathError )
+	{
+		fputs( "could not resolve the filesystem DLL path\n", stderr );
+		return 2;
+	}
 	int iterations = 20000;
 	if ( argc > 2 )
 	{
@@ -113,7 +125,7 @@ int wmain( int argc, wchar_t** argv )
 		iterations = static_cast<int>( value );
 	}
 
-	std::wstring binDir = dll.substr( 0, dll.find_last_of( L"\\/" ) );
+	const auto binDir = dll.parent_path();
 	SetDllDirectoryW( binDir.c_str() );
 	HMODULE module = LoadLibraryExW( dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH );
 	if ( !module )

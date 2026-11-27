@@ -1,6 +1,5 @@
 @echo off
-rem Builds the filesystem_stdio proxy and installs it into the engine checkout (install.ps1).
-rem Needs Visual Studio with the C++ x64 tools, and git for MinHook. Pass -noinstall to only build.
+rem Build the proxy and benchmark. Requires Visual Studio C++ x64 tools and Git for MinHook.
 setlocal
 
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -14,6 +13,3 @@ call "%VSDIR%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 -no_logo || e
 
 cmake -S "%~dp0." -B "%~dp0build" -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
 cmake --build "%~dp0build" || exit /b 1
-
-if /i "%~1"=="-noinstall" exit /b 0
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" || exit /b 1
